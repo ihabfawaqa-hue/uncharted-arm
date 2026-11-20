@@ -3017,6 +3017,32 @@ static void *uncharted_watch_thread(void *arg) {
   (void)arg;
   for (;;) {
     usleep(1000);
+    /* UNCHARTED_WATCH_DUMP=1: every 2 s print every word of every range (up to 60 dumps). */
+    static int dump_on = -1;
+    static long long next_dump_ms = 0;
+    static int dumps = 0;
+    if (dump_on < 0) {
+      const char *d = getenv("UNCHARTED_WATCH_DUMP");
+      dump_on = d && d[0] == '1';
+    }
+    if (dump_on && dumps < 60 && uncharted_watch_ms() >= next_dump_ms) {
+      next_dump_ms = uncharted_watch_ms() + 2000;
+      dumps++;
+      for (int i = 0; i < uncharted_watch_count; i++) {
+        struct uncharted_watch_range *r = &uncharted_watch_ranges[i];
+        fprintf(stderr, "[uncharted-watch-dump] mono_ms=%lld range=0x%llx len=0x%llx\n", uncharted_watch_ms(),
+                (unsigned long long)r->addr, (unsigned long long)r->len);
+        for (uint64_t off = 0; off + 4 <= r->len; off += 16) {
+          uint32_t w[4] = {0, 0, 0, 0};
+          uint64_t n = r->len - off < 16 ? r->len - off : 16;
+          memcpy(w, uncharted_watch_base + r->addr + off, (size_t)n);
+          float f[4];
+          memcpy(f, w, sizeof(f));
+          fprintf(stderr, "[uncharted-watch-dump]  +%02llx: %08x %08x %08x %08x | %g %g %g %g\n",
+                  (unsigned long long)off, w[0], w[1], w[2], w[3], f[0], f[1], f[2], f[3]);
+        }
+      }
+    }
     for (int i = 0; i < uncharted_watch_count; i++) {
       struct uncharted_watch_range *r = &uncharted_watch_ranges[i];
       uint8_t *now = uncharted_watch_base + r->addr;

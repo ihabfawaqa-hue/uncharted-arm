@@ -5817,6 +5817,457 @@ def patch_u2_scalar_copy_hle(root: Path) -> None:
     print(f"scalar copy HLE inserted ({path.name})")
 
 
+# ---- PC-port fixes (ported from the committed PC port). Each has an env switch that
+# defaults on; UNCHARTED_<NAME>=0 turns it off. Patch functions are idempotent.
+
+def _uc_once(text: str, old: str, new: str, label: str) -> str:
+    if text.count(old) != 1:
+        raise SystemExit(f"could not find unique anchor for {label} (found {text.count(old)})")
+    return text.replace(old, new, 1)
+
+
+UC_EFFECT_LOOP_CLAMP_SOURCE = r'''// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#include "shader_recompiler/info.h"
+#include "shader_recompiler/ir/basic_block.h"
+#include "shader_recompiler/ir/ir_emitter.h"
+#include "shader_recompiler/ir/passes/ir_passes.h"
+#include "shader_recompiler/ir/program.h"
+
+namespace Shader::Optimization {
+
+// Ported from the PC port. Naughty Dog's effect and crowd skinning compute shaders (cs 8f067540,
+// 7d7e7206, 0c936dd6) run, per vertex, a loop whose trip count is read from buffer 0 (u32 count,
+// u32 offset per vertex):
+//     entry = buffer0[vertex]; for (i = 0; i < entry.count; ++i) { ...buffer4[entry.offset + i]... }
+// A count that is not a small influence count (stale or garbage data) runs the loop billions of
+// times: the GPU hangs and the driver resets it ("Device lost"). The loop bound is clamped to
+// MaxEffectLoopCount, far above any real count. UNCHARTED_EFFECT_LOOP_CLAMP=0: off (the shaders as
+// before; their cache names change with it, see vk_pipeline_serialization.cpp).
+//
+// Pixel shader 689d1af9 (a soft-shadow filter that samples a depth map along a line of taps) has
+// the same shape with a single u32 count: `for (i = 0; i < buffer0[10]; ++i)`. Its count is a tap
+// count, so the clamp is lower: MaxShadowTapCount per pixel.
+constexpr u32 MaxEffectLoopCount = 4096;
+constexpr u32 MaxShadowTapCount = 256;
+constexpr u64 ShadowTapShader = 0x689d1af9;
+
+bool EffectLoopClamp(u64 pgm_hash) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_EFFECT_LOOP_CLAMP");
+        return !(env && env[0] == '0');
+    }();
+    return enabled &&
+           (pgm_hash == 0x8f067540 || pgm_hash == 0x7d7e7206 || pgm_hash == 0x0c936dd6 ||
+            pgm_hash == ShadowTapShader);
+}
+
+static bool IsIntCompare(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::ULessThan32:
+    case IR::Opcode::ULessThanEqual32:
+    case IR::Opcode::UGreaterThan32:
+    case IR::Opcode::UGreaterThanEqual32:
+    case IR::Opcode::SLessThan32:
+    case IR::Opcode::SLessThanEqual32:
+    case IR::Opcode::SGreaterThan32:
+    case IR::Opcode::SGreaterThanEqual32:
+    case IR::Opcode::IEqual32:
+    case IR::Opcode::INotEqual32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Clamps the loop bounds that use `count` directly. `any_order`: every integer compare of count
+/// against a loop counter (a phi), in either operand order; otherwise only `i < count`.
+static u32 ClampBounds(IR::Inst* count, u32 max_count, bool any_order = false) {
+    std::vector<IR::Use> bounds;
+    for (const IR::Use& use : count->Uses()) {
+        const IR::Opcode op = use.user->GetOpcode();
+        if (op == IR::Opcode::ULessThan32 && use.operand == 1) {
+            bounds.push_back(use);
+        } else if (any_order && IsIntCompare(op)) {
+            const IR::Value other = use.user->Arg(use.operand == 0 ? 1 : 0);
+            if (other.IsPhi()) {
+                bounds.push_back(use);
+            }
+        }
+    }
+    if (bounds.empty()) {
+        return 0;
+    }
+    IR::Block* const parent = count->GetParent();
+    IR::IREmitter ir{*parent, std::next(IR::Block::InstructionList::s_iterator_to(*count))};
+    const IR::U32 bound = ir.IMin(IR::U32{count}, ir.Imm32(max_count), false);
+    for (const IR::Use& use : bounds) {
+        use.user->SetArg(use.operand, bound);
+    }
+    return 1;
+}
+
+void EffectLoopClampPass(IR::Program& program) {
+    const u64 hash = program.info.pgm_hash;
+    if (!EffectLoopClamp(hash)) {
+        return;
+    }
+    u32 patched = 0;
+    if (hash == ShadowTapShader) {
+        for (IR::Block* const block : program.blocks) {
+            for (IR::Inst& inst : block->Instructions()) {
+                // The tap count is a scalar constant-buffer read (s_buffer_load_dword).
+                const IR::Opcode op = inst.GetOpcode();
+                if (op == IR::Opcode::ReadConstBuffer || op == IR::Opcode::LoadBufferU32) {
+                    patched += ClampBounds(&inst, MaxShadowTapCount, true);
+                }
+            }
+        }
+    }
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::LoadBufferU32x2) {
+                continue;
+            }
+            const IR::Value handle = inst.Arg(0);
+            if (!handle.IsImmediate() || handle.U32() != 0) {
+                continue;
+            }
+            const std::vector<IR::Use> loads(inst.Uses().begin(), inst.Uses().end());
+            for (const IR::Use& load_use : loads) {
+                IR::Inst* const count = load_use.user;
+                if (count->GetOpcode() != IR::Opcode::CompositeExtractU32x2 ||
+                    !count->Arg(1).IsImmediate() || count->Arg(1).U32() != 0) {
+                    continue;
+                }
+                // Only the loop bound: `i < count`.
+                patched += ClampBounds(count, MaxEffectLoopCount);
+            }
+        }
+    }
+    static u32 reports = 0;
+    static u32 shadow_reports = 0; // its own count: the compute shaders fill the first
+    u32& count = hash == ShadowTapShader ? shadow_reports : reports;
+    if (count < 8) {
+        ++count;
+        std::printf("GPU: effect shader %#llx: loop bound clamped to %u in %u place(s) "
+                    "(UNCHARTED_EFFECT_LOOP_CLAMP)\n",
+                    static_cast<unsigned long long>(hash),
+                    hash == ShadowTapShader ? MaxShadowTapCount : MaxEffectLoopCount, patched);
+        std::fflush(stdout);
+    }
+}
+
+} // namespace Shader::Optimization
+'''
+
+UC_EFFECT_LOOP_CLAMP_DECL = '''/// UNCHARTED_EFFECT_LOOP_CLAMP (default on; =0 off): clamps the loop bound of the effect and crowd
+/// skinning compute shaders and the shadow tap shader (effect_loop_clamp_pass.cpp). EffectLoopClamp
+/// tells whether a shader gets it (cache names).
+void EffectLoopClampPass(IR::Program& program);
+bool EffectLoopClamp(u64 pgm_hash);
+'''
+
+UC_SHADER_BINARY_NAME_HELPER = '''/// UNCHARTED_EFFECT_LOOP_CLAMP: a shader with a clamped loop bound gets its own cache name, so
+/// binaries compiled without the clamp are not reused.
+static std::string UnchartedShaderBinaryName(u64 pgm_hash, size_t perm_idx) {
+    const char* clamp = !Shader::Optimization::EffectLoopClamp(pgm_hash) ? ""
+                        : pgm_hash == 0x689d1af9                       ? "_lc2"
+                                                                       : "_lc1";
+    return fmt::format("{:#018x}_{}{}", pgm_hash, perm_idx, clamp);
+}
+'''
+
+
+def patch_effect_loop_clamp(root: Path) -> None:
+    """UNCHARTED_EFFECT_LOOP_CLAMP: new pass (ported from the PC port) in the shader recompiler,
+    registered after LowerBufferFormatToRaw, and its shaders get their own cache names."""
+    passes = root / "shadps4/shader_recompiler/ir/passes"
+    new_file = passes / "effect_loop_clamp_pass.cpp"
+    if not new_file.exists() or new_file.read_text(encoding="utf-8") != UC_EFFECT_LOOP_CLAMP_SOURCE:
+        new_file.write_text(UC_EFFECT_LOOP_CLAMP_SOURCE, encoding="utf-8")
+    header = passes / "ir_passes.h"
+    text = header.read_text(encoding="utf-8")
+    if "EffectLoopClampPass" not in text:
+        anchor = "void LowerBufferFormatToRaw(IR::Program& program);\n"
+        text = _uc_once(text, anchor, anchor + UC_EFFECT_LOOP_CLAMP_DECL, "ir_passes.h LowerBufferFormatToRaw")
+        header.write_text(text, encoding="utf-8")
+    recompiler = root / "shadps4/shader_recompiler/recompiler.cpp"
+    text = recompiler.read_text(encoding="utf-8")
+    call = "    Shader::Optimization::EffectLoopClampPass(program);\n"
+    if call not in text:
+        anchor = "    Shader::Optimization::LowerBufferFormatToRaw(program);\n"
+        text = _uc_once(text, anchor, anchor + call, "recompiler.cpp LowerBufferFormatToRaw call")
+        recompiler.write_text(text, encoding="utf-8")
+    serialization = root / "shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp"
+    text = serialization.read_text(encoding="utf-8")
+    ir_include = '#include "shader_recompiler/ir/passes/ir_passes.h"\n'
+    if ir_include not in text:
+        text = _uc_once(text, "#include <algorithm>\n", ir_include + "#include <algorithm>\n",
+                        "serialization include block")
+        serialization.write_text(text, encoding="utf-8")
+    if "UnchartedShaderBinaryName" not in text:
+        text = _uc_once(
+            text,
+            "} // namespace Serialization\n\nnamespace Vulkan {\n",
+            UC_SHADER_BINARY_NAME_HELPER + "} // namespace Serialization\n\nnamespace Vulkan {\n",
+            "serialization namespace end",
+        )
+        for old, new in (
+            ('fmt::format("{:#018x}_{}", pgm_hash, perm_idx)',
+             'Serialization::UnchartedShaderBinaryName(pgm_hash, perm_idx)'),
+            ('fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx)',
+             'Serialization::UnchartedShaderBinaryName(program->info.pgm_hash, perm_idx)'),
+            ('fmt::format("{:#018x}_{}", stage->program->info.pgm_hash,',
+             'Serialization::UnchartedShaderBinaryName(stage->program->info.pgm_hash,'),
+        ):
+            text = _uc_once(text, old, new, f"shader binary name {old[:30]}")
+        serialization.write_text(text, encoding="utf-8")
+    print("effect loop clamp applied")
+
+
+def patch_equeue_table_lock(root: Path) -> None:
+    """Kernel equeue table behind a shared_mutex (ported from the PC port): the unordered_map
+    rehashed while other guest threads looked queues up. Unconditional (a pure safety fix)."""
+    path = root / "shadps4/core/libraries/kernel/equeue.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "class EqueueTable" in text:
+        return
+    include_anchor = "#include <atomic>\n"
+    text = _uc_once(
+        text,
+        include_anchor,
+        include_anchor + "#include <mutex>\n#include <shared_mutex>\n#include <unordered_map>\n",
+        "equeue includes",
+    )
+    table_anchor = "static std::unordered_map<s32, EqueueInternal*> kqueues;\n"
+    table = '''// UNCHARTED (ported from the PC port): the queue table is used from every guest thread (create,
+// wait, trigger, timers). A lookup racing an insert (the map rehashing) read freed memory: a start
+// crash in Uncharted 2 while its GPU interrupt threads created and waited on queues. Lookups share
+// a lock; values are node-based, so references stay valid after the lock is released.
+class EqueueTable {
+public:
+    bool contains(s32 handle) const {
+        std::shared_lock lock{mutex};
+        return map.contains(handle);
+    }
+    EqueueInternal*& operator[](s32 handle) {
+        {
+            std::shared_lock lock{mutex};
+            if (const auto it = map.find(handle); it != map.end()) {
+                return it->second;
+            }
+        }
+        std::unique_lock lock{mutex};
+        return map[handle];
+    }
+    void erase(s32 handle) {
+        std::unique_lock lock{mutex};
+        map.erase(handle);
+    }
+
+private:
+    std::unordered_map<s32, EqueueInternal*> map;
+    mutable std::shared_mutex mutex;
+};
+static EqueueTable kqueues;
+'''
+    text = _uc_once(text, table_anchor, table, "equeue kqueues map")
+    path.write_text(text, encoding="utf-8")
+    print("equeue table lock applied")
+
+
+def patch_surface_format_fallback(root: Path) -> None:
+    """UNCHARTED_SURFACE_FORMAT_FALLBACK (default on): a garbage sharp's unknown format pair gets a
+    valid fallback format and one warning instead of an assert (ported from the PC port)."""
+    path = root / "shadps4/video_core/renderer_vulkan/liverpool_to_vk.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "UNCHARTED_SURFACE_FORMAT_FALLBACK" in text:
+        return
+    include_anchor = "#include <magic_enum/magic_enum.hpp>\n"
+    text = _uc_once(text, include_anchor, include_anchor + "#include <atomic>\n#include <cstdlib>\n",
+                    "liverpool_to_vk includes")
+    old = '''    bool found =
+        result != vk::Format::eUndefined || data_format == AmdGpu::DataFormat::FormatInvalid;
+    ASSERT_MSG(found, "Unknown data_format={} and num_format={}", static_cast<u32>(data_format),
+               static_cast<u32>(num_format));
+    return result;
+'''
+    new = '''    if (result != vk::Format::eUndefined || data_format == AmdGpu::DataFormat::FormatInvalid) {
+        return result;
+    }
+    // UNCHARTED_SURFACE_FORMAT_FALLBACK=0: assert as before.
+    static const bool fallback_enabled = [] {
+        const char* env = std::getenv("UNCHARTED_SURFACE_FORMAT_FALLBACK");
+        return !(env && env[0] == '0');
+    }();
+    if (!fallback_enabled) {
+        ASSERT_MSG(false, "Unknown data_format={} and num_format={}", static_cast<u32>(data_format),
+                   static_cast<u32>(num_format));
+        return result;
+    }
+    // Ported from the PC port: a format pair no hardware has comes from a garbage sharp (an unused
+    // descriptor slot). The GPU never reads it; the closest valid format of that layout keeps the
+    // game running instead of stopping it.
+    static std::atomic_flag warned{};
+    if (!warned.test_and_set(std::memory_order_relaxed)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Unknown data_format={} and num_format={}: using a fallback format "
+                    "(UNCHARTED_SURFACE_FORMAT_FALLBACK, logged once)",
+                    static_cast<u32>(data_format), static_cast<u32>(num_format));
+    }
+    for (const auto fallback : {AmdGpu::NumberFormat::Unorm, AmdGpu::NumberFormat::Uint,
+                                AmdGpu::NumberFormat::Float}) {
+        if (u32(data_format) < 64) {
+            result = surface_format_table[GetSurfaceFormatTableIndex(data_format, fallback)];
+            if (result != vk::Format::eUndefined) {
+                return result;
+            }
+        }
+    }
+    return vk::Format::eR8G8B8A8Unorm;
+'''
+    text = _uc_once(text, old, new, "SurfaceFormat assert")
+    path.write_text(text, encoding="utf-8")
+    print("surface format fallback applied")
+
+
+def patch_texture_whole_range_invalidation(root: Path) -> None:
+    """InvalidateMemoryFromGPU(..., whole_range): images overlapping the range, not only the one at
+    its base (ported from the PC port). Default false: existing callers are unchanged."""
+    header = root / "shadps4/video_core/texture_cache/texture_cache.h"
+    htext = header.read_text(encoding="utf-8")
+    if "bool whole_range = false" not in htext:
+        htext = _uc_once(
+            htext,
+            "    void InvalidateMemoryFromGPU(VAddr address, size_t max_size);\n",
+            "    /// whole_range: every image overlapping the range, not only the one at its base.\n"
+            "    void InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool whole_range = false);\n",
+            "texture_cache.h InvalidateMemoryFromGPU",
+        )
+        header.write_text(htext, encoding="utf-8")
+    path = root / "shadps4/video_core/texture_cache/texture_cache.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "whole_range ? !image.Overlaps" not in text:
+        old = '''void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+    // Partial buffer writes still need the image's untouched bytes in guest memory.
+    ResolveReadbacks(address, max_size, true, ReadbackSource::GpuPartialWrite);
+    std::scoped_lock lock{mutex};
+    ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
+        // Only consider images that match base address.
+        // TODO: Maybe also consider subresources
+        if (image.info.guest_address != address) {
+            return;
+        }
+'''
+        new = '''void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool whole_range) {
+    // Partial buffer writes still need the image's untouched bytes in guest memory.
+    ResolveReadbacks(address, max_size, true, ReadbackSource::GpuPartialWrite);
+    std::scoped_lock lock{mutex};
+    ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
+        // Only consider images that match base address, or with whole_range every image
+        // overlapping the written range.
+        // TODO: Maybe also consider subresources
+        if (whole_range ? !image.Overlaps(address, max_size)
+                        : image.info.guest_address != address) {
+            return;
+        }
+'''
+        text = _uc_once(text, old, new, "InvalidateMemoryFromGPU body")
+        path.write_text(text, encoding="utf-8")
+    print("texture whole-range invalidation applied")
+
+
+def patch_pending_note_fix(root: Path) -> None:
+    """UNCHARTED_PENDING_NOTE_FIX (default on): a write noted before its packet is committed lasts
+    until that packet has run (ported from the PC port: notes_before_commit, Head() + 1)."""
+    header = root / "shadps4/video_core/renderer_vulkan/vk_rasterizer.h"
+    htext = header.read_text(encoding="utf-8")
+    if "bool notes_before_commit" not in htext:
+        htext = _uc_once(
+            htext,
+            "    u32 pending_checks = 0;\n",
+            "    u32 pending_checks = 0;\n"
+            "    /// UNCHARTED: set while PostDraw prepares a packet (its written resources are noted before\n"
+            "    /// the packet is committed): such notes last until that packet has run.\n"
+            "    bool notes_before_commit{false};\n",
+            "vk_rasterizer.h pending_checks",
+        )
+        header.write_text(htext, encoding="utf-8")
+    path = root / "shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "notes_before_commit" not in text:
+        text = _uc_once(
+            text,
+            "               num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);\n"
+            "    for (const auto* stage : stages) {\n",
+            "               num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);\n"
+            "    notes_before_commit = true;\n"
+            "    for (const auto* stage : stages) {\n",
+            "PostDraw packet size",
+        )
+        text = _uc_once(
+            text,
+            "    dirty.Clear();\n"
+            "    draw_pipe->Commit(static_cast<u32>(out - start));\n"
+            "    PrintPipeStats();\n",
+            "    dirty.Clear();\n"
+            "    draw_pipe->Commit(static_cast<u32>(out - start));\n"
+            "    notes_before_commit = false;\n"
+            "    PrintPipeStats();\n",
+            "PostDraw commit",
+        )
+        text = _uc_once(
+            text,
+            "    // Draws write the same buffers over and over: an entry for the range only moves on.\n"
+            "    const u64 position = draw_pipe->Head();\n",
+            "    // Draws write the same buffers over and over: an entry for the range only moves on.\n"
+            "    // UNCHARTED_PENDING_NOTE_FIX=0: as before. Head() is where the packet being prepared\n"
+            "    // starts; one past it is done once this packet has run (ported from the PC port).\n"
+            "    static const bool note_fix = [] {\n"
+            "        const char* env = std::getenv(\"UNCHARTED_PENDING_NOTE_FIX\");\n"
+            "        return !(env && env[0] == '0');\n"
+            "    }();\n"
+            "    const u64 position = draw_pipe->Head() + (note_fix && notes_before_commit ? 1 : 0);\n",
+            "NotePendingGpuWrite position",
+        )
+        path.write_text(text, encoding="utf-8")
+    print("pending note fix applied")
+
+
+def patch_sampler_null_border_table(root: Path) -> None:
+    """UNCHARTED_SAMPLER_NULL_BORDER (default on): a custom border colour with the border table at
+    address 0 is transparent black, not a read of address 0 (ported from the PC port)."""
+    path = root / "shadps4/video_core/texture_cache/sampler.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "UNCHARTED_SAMPLER_NULL_BORDER" in text:
+        return
+    include_anchor = "#include <atomic>\n"
+    text = _uc_once(text, include_anchor, include_anchor + "#include <cstdlib>\n", "sampler includes")
+    old = "    std::array<float, 4> custom_border_color_array{};\n    if (border_color == vk::BorderColor::eFloatCustomEXT) {\n"
+    new = '''    std::array<float, 4> custom_border_color_array{};
+    // UNCHARTED_SAMPLER_NULL_BORDER=0: as before. Ported from the PC port: a sampler can ask for a
+    // custom border colour while the border table address is 0: no table, transparent black.
+    static const bool null_border_guard = [] {
+        const char* env = std::getenv("UNCHARTED_SAMPLER_NULL_BORDER");
+        return !(env && env[0] == '0');
+    }();
+    if (null_border_guard && border_color == vk::BorderColor::eFloatCustomEXT &&
+        border_color_base.Address<VAddr>() == 0) {
+        border_color = vk::BorderColor::eFloatTransparentBlack;
+    }
+    if (border_color == vk::BorderColor::eFloatCustomEXT) {
+'''
+    text = _uc_once(text, old, new, "sampler custom border block")
+    path.write_text(text, encoding="utf-8")
+    print("sampler null border table guard applied")
+
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="isolated GoW3 GPU source copy")
@@ -6296,6 +6747,12 @@ def main() -> None:
     patch_u2_ray_gather_barriers(args.root)
     patch_draw_trace_flip_list_vbufnz(args.root)
     patch_u2_scalar_copy_hle(args.root)
+    patch_effect_loop_clamp(args.root)
+    patch_equeue_table_lock(args.root)
+    patch_surface_format_fallback(args.root)
+    patch_texture_whole_range_invalidation(args.root)
+    patch_pending_note_fix(args.root)
+    patch_sampler_null_border_table(args.root)
 
 
 if __name__ == "__main__":
