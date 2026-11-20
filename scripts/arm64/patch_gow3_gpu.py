@@ -5228,10 +5228,604 @@ def patch_flip_slot_trace(root: Path) -> None:
     _edit_once(presenter, FLIP_SLOT_PRESENT_OLD, FLIP_SLOT_PRESENT_NEW, "Present swapchain submit")
 
 
+UNCHARTED_FAULT_TRACE_HEADER = r'''// SPDX-License-Identifier: GPL-2.0-or-later
+// uncharted-arm diagnostic, opt-in with UNCHARTED_TRACE_FAULTS=1. Inert when unset.
+#pragma once
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
+namespace UnchartedFaultTrace {
+
+inline bool Enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_TRACE_FAULTS");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
+// Bounded output: at most 200 lines per slot (0 = write fault log, 1 = readback overlap log).
+inline bool Budget(int slot) {
+    static std::atomic<int> used[2]{};
+    return used[slot].fetch_add(1, std::memory_order_relaxed) < 200;
+}
+
+} // namespace UnchartedFaultTrace
+'''
+
+
+def patch_fault_trace_header(root: Path) -> None:
+    """Write video_core/uncharted_fault_trace.h (the UNCHARTED_TRACE_FAULTS switch and budget)."""
+    path = root / "shadps4/video_core/uncharted_fault_trace.h"
+    if path.exists() and path.read_text(encoding="utf-8") == UNCHARTED_FAULT_TRACE_HEADER:
+        return
+    path.write_text(UNCHARTED_FAULT_TRACE_HEADER, encoding="utf-8")
+
+
+def _add_include_once(path: Path, include: str, anchor: str) -> None:
+    """Insert `include` right after `anchor` (an exact line) unless the file already has it."""
+    if include in path.read_text(encoding="utf-8"):
+        return
+    _replace_once(path, anchor, anchor + include, f"include anchor for {include.strip()}")
+
+
+def patch_fault_trace_page_manager(path: Path) -> None:
+    """UNCHARTED_TRACE_FAULTS: log the first 8 faults of each run of one page, plus its watchers.
+
+    Prints fault addr, 16 KiB page, thread, handled flag, the page's write/read watcher counts
+    and permissions after OnWriteFault, and the guard point (repeat 1000). Nothing when unset.
+    """
+    source = path.read_text(encoding="utf-8")
+    if "uncharted_fault_trace.h" in source:
+        return
+    _add_include_once(path, '#include "video_core/uncharted_fault_trace.h"\n',
+                      '#include "video_core/page_state.h"\n')
+    _replace_once(path, "    inline static Vulkan::Rasterizer* rasterizer;\n",
+                  "    inline static Vulkan::Rasterizer* rasterizer;\n"
+                  "    inline static Impl* trace_impl = nullptr; // UNCHARTED_TRACE_FAULTS only\n",
+                  "Impl rasterizer static member (trace)")
+    _replace_once(path,
+                  "    SignalImpl(Vulkan::Rasterizer* rasterizer_) : Impl() {\n"
+                  "        rasterizer = rasterizer_;\n",
+                  "    SignalImpl(Vulkan::Rasterizer* rasterizer_) : Impl() {\n"
+                  "        rasterizer = rasterizer_;\n"
+                  "        trace_impl = this;\n"
+                  "        (void)UnchartedFaultTrace::Enabled();\n",
+                  "SignalImpl constructor (trace)")
+    old = "        if (handled && repeat_count >= FaultRepeatLimit &&\n"
+    new = r'''        // Only faults on a page that still has watchers after OnWriteFault (the first 8 of a run),
+        // plus power-of-two repeat counts from 16 on and the guard point: ordinary faults are silent.
+        const bool trace_fault = UnchartedFaultTrace::Enabled() && trace_impl &&
+            (repeat_count == FaultRepeatLimit ||
+             (repeat_count >= 16 && (repeat_count & (repeat_count - 1)) == 0) ||
+             (repeat_count <= 8 &&
+              (trace_impl->cached_pages[fault_page].num_write_watchers != 0 ||
+               trace_impl->cached_pages[fault_page].num_read_watchers != 0)));
+        if (trace_fault && UnchartedFaultTrace::Budget(0)) {
+            const PageState& state = trace_impl->cached_pages[fault_page];
+            std::fprintf(stderr,
+                         "[uncharted-trace-faults] fault addr=%#llx page=%#llx gpu=%d write=%d "
+                         "handled=%d repeat=%u write_watchers=%u read_watchers=%u perms=%#x\n",
+                         static_cast<unsigned long long>(addr),
+                         static_cast<unsigned long long>(fault_page << PM_PAGE_BITS),
+                         is_gpu_thread ? 1 : 0, Common::IsWriteError(context) ? 1 : 0,
+                         handled ? 1 : 0, static_cast<unsigned>(repeat_count),
+                         static_cast<unsigned>(state.num_write_watchers),
+                         static_cast<unsigned>(state.num_read_watchers),
+                         static_cast<unsigned>(state.Perms()));
+            std::fflush(stderr);
+        }
+        if (handled && repeat_count >= FaultRepeatLimit &&
+'''
+    _replace_once(path, old, new, "GuestFaultSignalHandler guard condition (trace)")
+
+
+def patch_fault_trace_readback(root: Path) -> None:
+    """UNCHARTED_TRACE_FAULTS: when a CPU access finds no pending copy, list the copies that share
+    its 16 KiB tracker page (their watched flag and tick). That is the H1 signal: a watched copy on
+    the faulting page that the 4 KiB overlap test misses.
+    """
+    queue = root / "shadps4/video_core/texture_cache/readback_queue.h"
+    cache = root / "shadps4/video_core/texture_cache/texture_cache.cpp"
+    if "TraceTrackerPage" not in queue.read_text(encoding="utf-8"):
+        _add_include_once(queue, '#include "video_core/uncharted_fault_trace.h"\n', "#include <utility>\n")
+        _add_include_once(queue, '#include "video_core/buffer_cache/region_definitions.h"\n',
+                          "#include <utility>\n")
+        _replace_once(queue,
+                      "    std::uint64_t RequiredTick(std::uint64_t address, std::uint64_t size) const {\n",
+                      r'''    // gow3 UNCHARTED_TRACE_FAULTS: pending copies that share a tracker page with [address, size).
+    void TraceTrackerPage(std::uint64_t address, std::uint64_t size, const char* what) const {
+        const std::uint64_t page_mask = ~(TRACKER_BYTES_PER_PAGE - 1);
+        const std::uint64_t begin = address & page_mask;
+        const std::uint64_t end = (address + size + TRACKER_BYTES_PER_PAGE - 1) & page_mask;
+        int matches = 0;
+        for (const auto& entry : entries) {
+            const std::uint64_t entry_begin = entry.address & page_mask;
+            const std::uint64_t entry_end =
+                (entry.address + entry.size + TRACKER_BYTES_PER_PAGE - 1) & page_mask;
+            if (!entry.valid || !(begin < entry_end && entry_begin < end)) {
+                continue;
+            }
+            // Silent unless a copy shares the tracker page (the H1 case); budgeted per call.
+            if (++matches == 1 && !UnchartedFaultTrace::Budget(1)) {
+                return;
+            }
+            std::fprintf(stderr,
+                         "[uncharted-trace-faults] readback-%s addr=%#llx size=%#llx "
+                         "entry=%#llx+%#llx watched=%d tick=%llu\n",
+                         what, static_cast<unsigned long long>(address),
+                         static_cast<unsigned long long>(size),
+                         static_cast<unsigned long long>(entry.address),
+                         static_cast<unsigned long long>(entry.size), entry.watched ? 1 : 0,
+                         static_cast<unsigned long long>(entry.tick));
+        }
+        if (matches != 0) {
+            std::fflush(stderr);
+        }
+    }
+
+    std::uint64_t RequiredTick(std::uint64_t address, std::uint64_t size) const {
+''',
+                      "ReadbackQueue::RequiredTick (trace)")
+    if "TraceTrackerPage" not in cache.read_text(encoding="utf-8"):
+        _replace_once(cache,
+                      "        if (!pending_readbacks.RequiredTick(address, size)) return false;\n",
+                      "        if (!pending_readbacks.RequiredTick(address, size)) {\n"
+                      "            if (UnchartedFaultTrace::Enabled()) {\n"
+                      "                pending_readbacks.TraceTrackerPage(\n"
+                      "                    address, size, source == ReadbackSource::CpuWrite ? \"write\" : \"read\");\n"
+                      "            }\n"
+                      "            return false;\n"
+                      "        }\n",
+                      "ResolveReadbacks RequiredTick early return (trace)")
+
+
+def patch_readback_overlap_tracker_page(root: Path) -> None:
+    """Readback overlap checks use the tracker page (16 KiB on Apple arm64), not 4 KiB.
+
+    Readback watchers are counted per tracker page, so a watched copy blocks reads and writes on
+    its whole page. OverlapsPage tested 4 KiB pages, so an access to a neighbouring 4 KiB sub-page
+    found no pending readback, kept the watcher, and re-faulted forever (handled=true).
+    UNCHARTED_READBACK_TRACKER_PAGES=1 selects the tracker page; unset keeps the 4 KiB test.
+    """
+    path = root / "shadps4/video_core/texture_cache/readback_queue.h"
+    if "OverlapPageMask" in path.read_text(encoding="utf-8"):
+        return
+    _add_include_once(path, "#include <cstdlib>\n", "#include <cstdint>\n")
+    _add_include_once(path, '#include "video_core/buffer_cache/region_definitions.h"\n',
+                      "#include <utility>\n")
+    old = """    static bool OverlapsPage(const Entry& entry, std::uint64_t address, std::uint64_t size) {
+        if (!size) return false;
+        const auto begin = entry.address & ~std::uint64_t{4095};
+        const auto end = (entry.address + entry.size + 4095) & ~std::uint64_t{4095};
+        return address < end && begin < address + size;
+    }"""
+    new = """    // gow3: overlap granularity (see patch_readback_overlap_tracker_page). Opt-in.
+    static std::uint64_t OverlapPageMask() {
+        static const std::uint64_t mask = [] {
+            const char* env = std::getenv("UNCHARTED_READBACK_TRACKER_PAGES");
+            return (env && env[0] == '1') ? std::uint64_t{TRACKER_BYTES_PER_PAGE - 1}
+                                          : std::uint64_t{4095};
+        }();
+        return mask;
+    }
+    static bool OverlapsPage(const Entry& entry, std::uint64_t address, std::uint64_t size) {
+        if (!size) return false;
+        const std::uint64_t mask = OverlapPageMask();
+        const auto begin = entry.address & ~mask;
+        const auto end = (entry.address + entry.size + mask) & ~mask;
+        return address < end && begin < address + size;
+    }"""
+    _replace_once(path, old, new, "readback OverlapsPage 4 KiB granularity")
+
+
+DMA_TRACE_SHIM = r'''extern "C" int gow3gpu_trace_read_guest(uint64_t address, void* destination, uint64_t size) {
+    // uncharted-arm diagnostic (UNCHARTED_TRACE_DMA): reads guest bytes for the DMA trace in liverpool.cpp.
+    Gow3GpuGuestMemoryApi api{};
+    if (!GetGuestMemoryApi(api) || !api.read) return 0;
+    return api.read(api.user_context, address, destination, size) ? 1 : 0;
+}
+
+'''
+
+DMA_TRACE_INCLUDE_DECL = '''#include "video_core/amdgpu/liverpool.h"
+
+// uncharted-arm diagnostic (UNCHARTED_TRACE_DMA): see gow3gpu_trace_read_guest in shim/gow3gpu.cpp.
+extern "C" int gow3gpu_trace_read_guest(uint64_t address, void* destination, uint64_t size);
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <vector>
+'''
+
+DMA_TRACE_HELPERS = r'''// uncharted-arm diagnostic (UNCHARTED_TRACE_DMA=<hexstart>-<hexend>[,...], zero cost off): log every DMA_DATA /
+// WRITE_DATA packet whose destination or source overlaps a watched range, with the first 0x40 source bytes read
+// through the guest memory API. Line format: [uncharted-dma] mono_ms=<CLOCK_MONOTONIC ms> <what> src_sel dst_sel
+// dst src size fill.
+struct UnchartedDmaRange {
+    u64 begin;
+    u64 end;
+};
+
+static const std::vector<UnchartedDmaRange>& UnchartedDmaRanges() {
+    static const std::vector<UnchartedDmaRange> ranges = [] {
+        std::vector<UnchartedDmaRange> out;
+        const char* spec = std::getenv("UNCHARTED_TRACE_DMA");
+        if (!spec || !*spec) return out;
+        const std::string s(spec);
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t comma = s.find(',', pos);
+            if (comma == std::string::npos) comma = s.size();
+            const std::string part = s.substr(pos, comma - pos);
+            const size_t dash = part.find('-');
+            if (dash != std::string::npos) {
+                const u64 begin = std::strtoull(part.c_str(), nullptr, 16);
+                const u64 end = std::strtoull(part.c_str() + dash + 1, nullptr, 16);
+                if (end > begin) out.push_back({begin, end});
+            }
+            pos = comma + 1;
+        }
+        return out;
+    }();
+    return ranges;
+}
+
+static bool UnchartedDmaOverlaps(u64 address, u64 size) {
+    for (const auto& range : UnchartedDmaRanges()) {
+        if (address < range.end && address + size > range.begin) return true;
+    }
+    return false;
+}
+
+static void UnchartedDmaLog(const char* what, u64 dst, u64 src, u64 size, int src_sel, int dst_sel, u32 fill) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const long long ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    std::fprintf(stderr,
+                 "[uncharted-dma] mono_ms=%lld %s src_sel=%d dst_sel=%d dst=0x%llx src=0x%llx size=0x%llx fill=0x%08x\n",
+                 ms, what, src_sel, dst_sel, (unsigned long long)dst, (unsigned long long)src,
+                 (unsigned long long)size, fill);
+    if (src_sel < 0 || src == 0) return;
+    u32 words[16] = {};
+    const u64 n = size < sizeof(words) ? size : sizeof(words);
+    if (n == 0 || !gow3gpu_trace_read_guest(src, words, n)) {
+        std::fprintf(stderr, "[uncharted-dma]   source read failed or empty\n");
+        return;
+    }
+    for (int row = 0; row < 4; row++) {
+        std::fprintf(stderr, "[uncharted-dma]   src+0x%02x:", row * 16);
+        for (int k = 0; k < 4; k++) std::fprintf(stderr, " %08x", words[row * 4 + k]);
+        std::fprintf(stderr, " |");
+        for (int k = 0; k < 4; k++) {
+            float f;
+            std::memcpy(&f, &words[row * 4 + k], sizeof(f));
+            std::fprintf(stderr, " %g", f);
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
+'''
+
+DMA_TRACE_CALL = '''    if (!UnchartedDmaRanges().empty()) {
+        const bool src_mem = dma_data->src_sel == DmaDataSrc::Memory ||
+                             dma_data->src_sel == DmaDataSrc::MemoryUsingL2;
+        const bool dst_mem = dma_data->dst_sel == DmaDataDst::Memory ||
+                             dma_data->dst_sel == DmaDataDst::MemoryUsingL2;
+        const u64 size = dma_data->NumBytes();
+        const u64 dst = dst_mem ? dma_data->DstAddress<VAddr>() : 0;
+        const u64 src = src_mem ? dma_data->SrcAddress<VAddr>() : 0;
+        if ((dst_mem && UnchartedDmaOverlaps(dst, size)) || (src_mem && UnchartedDmaOverlaps(src, size))) {
+            UnchartedDmaLog("dma_data", dst, src_mem ? src : 0, size, src_mem ? (int)dma_data->src_sel : -1,
+                            (int)dma_data->dst_sel, dma_data->data);
+        }
+    }
+'''
+
+DMA_TRACE_WRITE_CALL = '''    if (!UnchartedDmaRanges().empty() && UnchartedDmaOverlaps(guest_address, size)) {
+        u32 first = 0;
+        std::memcpy(&first, write_data->data, size < 4 ? size : 4);
+        UnchartedDmaLog("write_data", guest_address, 0, size, -1, -1, first);
+    }
+'''
+
+
+def patch_uncharted_dma_trace(root: Path) -> None:
+    """UNCHARTED_TRACE_DMA=<hexstart>-<hexend>[,...] (opt-in): log DMA_DATA/WRITE_DATA packets touching a range.
+
+    root is the GPU source copy (gow3gpu-source/gpu). Edits: the guest-read accessor in shim/gow3gpu.cpp, and
+    in shadps4/video_core/amdgpu/liverpool.cpp the includes, the helpers, and the calls in RunDmaData and
+    RunWriteData. Zero cost when the variable is unset (the range list is empty).
+    """
+    shim = root / "shim/gow3gpu.cpp"
+    shim_text = shim.read_text(encoding="utf-8")
+    if "gow3gpu_trace_read_guest" not in shim_text:
+        anchor = 'extern "C" int gow3gpu_set_guest_memory_api(const Gow3GpuGuestMemoryApi* api) {\n'
+        if shim_text.count(anchor) != 1:
+            raise SystemExit(f"guest API setter anchor is not unique in {shim}")
+        shim.write_text(shim_text.replace(anchor, DMA_TRACE_SHIM + anchor), encoding="utf-8")
+    liverpool = root / "shadps4/video_core/amdgpu/liverpool.cpp"
+    text = liverpool.read_text(encoding="utf-8")
+    if "UnchartedDmaRanges" in text:
+        return
+    include = '#include "video_core/amdgpu/liverpool.h"\n'
+    dma_head = ("void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {\n"
+                "    const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);\n"
+                "    ASSERT(dma_data->command.das == 0);\n")
+    write_head = ("    const VAddr guest_address = write_data->Address<VAddr>();\n"
+                  "    const u32 size = (header->type3.count.Value() - 2) * sizeof(u32);\n")
+    for name, anchor in (("include", include), ("dma", dma_head), ("write", write_head)):
+        if text.count(anchor) != 1:
+            raise SystemExit(f"liverpool.cpp {name} anchor is not unique in {liverpool}")
+    text = text.replace(include, DMA_TRACE_INCLUDE_DECL)
+    text = text.replace(dma_head, DMA_TRACE_HELPERS + dma_head + DMA_TRACE_CALL)
+    text = text.replace(write_head, write_head + DMA_TRACE_WRITE_CALL)
+    liverpool.write_text(text, encoding="utf-8")
+    print(f"uncharted DMA trace inserted ({liverpool.name})")
+
+
+def patch_u2_ray_gather_barriers(root: Path) -> None:
+    passes = root / "shadps4/shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp"
+    cache_default = root / "shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp"
+    # Upgrade from the default-off text in place (no-op on a fresh tree or once the new text is present).
+    for path, old, new in (
+        (passes,
+         "            return value && value[0] == '1' && value[1] == '\\0';\n",
+         "            return !(value && value[0] == '0' && value[1] == '\\0');\n"),
+        (cache_default,
+         "        ray_gather && ray_gather[0] == '1' && ray_gather[1] == '\\0' ? 0x80000000u : 0u;\n",
+         "        !(ray_gather && ray_gather[0] == '0' && ray_gather[1] == '\\0') ? 0x80000000u : 0u;\n"),
+    ):
+        text = path.read_text(encoding="utf-8")
+        if old in text:
+            if text.count(old) != 1:
+                raise SystemExit(f"default-off ray gather text is not unique in {path}")
+            path.write_text(text.replace(old, new), encoding="utf-8")
+            print(f"ray gather default-on upgrade ({path.name})")
+    _edit_once(
+        passes, "#include <unordered_set>\n",
+        "#include <algorithm>\n#include <cstdlib>\n#include <unordered_set>\n",
+        "ray gather barrier includes",
+    )
+    anchor = (
+        "    // The compiler can only omit barriers when the local workgroup size is the same as the HW\n"
+    )
+    _edit_once(
+        passes, anchor,
+        """    // U2 RayGather uses a 16-thread group and reuses the same LDS record every iteration.
+    if (program.info.pgm_hash == 0xc92150ba && profile.needs_lds_barriers &&
+        cs_info.workgroup_size == std::array<u32, 3>{16, 1, 1} && shared_memory_size >= 64) {
+        static const bool enabled = [] {
+            const char* value = std::getenv("UNCHARTED_U2_RAY_GATHER_BARRIERS");
+            return !(value && value[0] == '0' && value[1] == '\\0');
+        }();
+        if (enabled) {
+            using Type = IR::AbstractSyntaxNode::Type;
+            IR::Block* writer_merge = nullptr;
+            IR::Block* loop_continue = nullptr;
+            for (const auto& node : program.syntax_list) {
+                if (node.type == Type::Loop) {
+                    loop_continue = node.data.loop.continue_block;
+                } else if (node.type == Type::If &&
+                           std::ranges::any_of(node.data.if_node.body->Instructions(),
+                                               IsWriteShared)) {
+                    writer_merge = node.data.if_node.merge;
+                }
+            }
+            if (writer_merge && loop_continue && FindDivergentLoops(program.syntax_list).empty()) {
+                EmitBarrierAtBlockStart(writer_merge);
+                EmitBarrierAtBlockStart(loop_continue);
+            }
+            return;
+        }
+    }
+""" + anchor,
+        "U2 ray gather barrier insertion",
+    )
+    cache = root / "shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp"
+    anchor = "    return base + memory_version + bda_version + srt_version + u2_tsharp_version +\n"
+    _edit_once(
+        cache, anchor,
+        """    const char* ray_gather = std::getenv("UNCHARTED_U2_RAY_GATHER_BARRIERS");
+    const u32 ray_gather_version =
+        !(ray_gather && ray_gather[0] == '0' && ray_gather[1] == '\\0') ? 0x80000000u : 0u;
+    return ray_gather_version + base + memory_version + bda_version + srt_version + u2_tsharp_version +
+""",
+        "U2 ray gather shader cache version",
+    )
+
+
+def patch_draw_trace_flip_list_vbufnz(root: Path) -> None:
+    """UNCHARTED_TRACE_DRAWS_FLIP may be a comma list (e.g. 4700,9000,14000); the per-frame print cap resets at
+    each frame; UNCHARTED_TRACE_VBUF_NZ=1 adds, per buffer of a traced draw, a full-range non-zero dword count
+    ("[uncharted-vbufnz]") read through the same guest-memory path as the existing vbuf line. Off costs nothing."""
+    path = root / "shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "uncharted_flip_hit" in text:
+        return
+    old_hit = "            if (flip_now == target && num_indices >= uncharted_min_idx &&\n"
+    new_hit = (
+        "            static const std::vector<u64> uncharted_flip_list = [] {\n"
+        "                std::vector<u64> out;\n"
+        "                const char* value = std::getenv(\"UNCHARTED_TRACE_DRAWS_FLIP\");\n"
+        "                for (const char* p = value ? value : \"\"; *p;) {\n"
+        "                    char* end = nullptr;\n"
+        "                    const unsigned long long v = std::strtoull(p, &end, 10);\n"
+        "                    if (end == p) { ++p; continue; }\n"
+        "                    out.push_back(v);\n"
+        "                    p = end;\n"
+        "                    if (*p == ',') ++p;\n"
+        "                }\n"
+        "                return out;\n"
+        "            }();\n"
+        "            bool uncharted_flip_hit = flip_now == target;\n"
+        "            if (uncharted_flip_list.size() > 1) {\n"
+        "                uncharted_flip_hit = false;\n"
+        "                for (const u64 f : uncharted_flip_list) uncharted_flip_hit |= (f == flip_now);\n"
+        "            }\n"
+        "            if (uncharted_flip_hit && num_indices >= uncharted_min_idx &&\n"
+    )
+    assert text.count(old_hit) == 1, "hit anchor"
+    text = text.replace(old_hit, new_hit)
+    old_reset = ("                uncharted_cur_indices.store(0, std::memory_order_relaxed);\n"
+                 "            }\n"
+                 "            const u32 in_frame = uncharted_cur_draws.fetch_add(1, std::memory_order_relaxed) + 1;\n")
+    new_reset = ("                uncharted_cur_indices.store(0, std::memory_order_relaxed);\n"
+                 "                uncharted_printed.store(0, std::memory_order_relaxed);\n"
+                 "            }\n"
+                 "            const u32 in_frame = uncharted_cur_draws.fetch_add(1, std::memory_order_relaxed) + 1;\n")
+    assert text.count(old_reset) == 1, "reset anchor"
+    text = text.replace(old_reset, new_reset)
+    old_dump = ("                        for (const u32 w : data) {\n"
+                "                            std::fprintf(stderr, \" %08x\", w);\n"
+                "                        }\n"
+                "                        std::fprintf(stderr, \"\\n\");\n")
+    new_dump = old_dump + (
+        "                        static const bool uncharted_vbuf_nz = [] {\n"
+        "                            const char* value = std::getenv(\"UNCHARTED_TRACE_VBUF_NZ\");\n"
+        "                            return value && value[0] == '1';\n"
+        "                        }();\n"
+        "                        if (uncharted_vbuf_nz && base && sharp.stride && sharp.num_records) {\n"
+        "                            const u64 total = u64(sharp.stride) * u64(sharp.num_records);\n"
+        "                            const u64 cap = total < (u64{64} << 20) ? total : (u64{64} << 20);\n"
+        "                            u64 nz = 0, dwords = 0;\n"
+        "                            u8 chunk[4096];\n"
+        "                            for (u64 off = 0; off < cap; off += sizeof(chunk)) {\n"
+        "                                const u64 n = (cap - off) < sizeof(chunk) ? cap - off : sizeof(chunk);\n"
+        "                                if (!memory->CopySparseMemory(base + off, chunk, n)) break;\n"
+        "                                for (u64 k = 0; k + 4 <= n; k += 4) {\n"
+        "                                    u32 word;\n"
+        "                                    std::memcpy(&word, chunk + k, 4);\n"
+        "                                    ++dwords;\n"
+        "                                    nz += (word != 0);\n"
+        "                                }\n"
+        "                            }\n"
+        "                            std::fprintf(stderr,\n"
+        "                                         \"[uncharted-vbufnz] flip=%llu draw=%u vs=%016llx i=%zu base=%#llx \"\n"
+        "                                         \"bytes=%llu nonzero_dwords=%llu dwords=%llu\\n\",\n"
+        "                                         static_cast<unsigned long long>(flip_now), in_frame,\n"
+        "                                         static_cast<unsigned long long>(vs_info.pgm_hash), bi,\n"
+        "                                         static_cast<unsigned long long>(base),\n"
+        "                                         static_cast<unsigned long long>(cap),\n"
+        "                                         static_cast<unsigned long long>(nz),\n"
+        "                                         static_cast<unsigned long long>(dwords));\n"
+        "                        }\n"
+    )
+    assert text.count(old_dump) == 1, "dump anchor"
+    text = text.replace(old_dump, new_dump)
+    path.write_text(text, encoding="utf-8")
+    print(f"flip list and vbufnz inserted ({path.name})")
+
+
+SCALAR_COPY_HLE_FN = r'''// uncharted-arm port (UNCHARTED_SCALAR_COPY_HLE, default on, =0 off): Uncharted's compute copies
+// 0x2d215c3b (one dword per workgroup) and 0x6a6422a9 (64 dwords per workgroup) fill small constant blocks
+// (the model transforms behind the wide terrain and sky draws) and the mesh raycaster record arrays in GUEST
+// memory. Run on the GPU only, the guest reads (the SRT walker, MeshRaycaster::HandleResults) see zeros.
+// Minimal version: the source is read back from the GPU first when the GPU may have written it, the copy is
+// made in guest memory, the destination is invalidated for the GPU and its textures, and the GPU dispatch is
+// skipped. Copies of 1 MiB or more stay on the GPU as before.
+static constexpr u64 SCALAR_COPY_SHADER_HASH = 0x2d215c3b;
+static constexpr u64 SCALAR_COPY64_SHADER_HASH = 0x6a6422a9;
+
+static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
+                                 Rasterizer& rasterizer, u64 group_size) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_SCALAR_COPY_HLE");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled || info.buffers.size() != 2) {
+        return false;
+    }
+    const auto ud = info.UserData();
+    if (ud.size() <= 6) {
+        return false;
+    }
+    const auto src = info.buffers[0].GetSharp(info);
+    const auto dst = info.buffers[1].GetSharp(info);
+    if (src.GetStride() != 4 || dst.GetStride() != 4 || !src.base_address || !dst.base_address) {
+        return false;
+    }
+    const u64 count = std::min<u64>({u64(cs_program.dim_x) * group_size, u64(ud[6]),
+                                     u64(src.num_records), u64(dst.num_records)});
+    if (count == 0) {
+        return true;
+    }
+    const u64 size = count * 4;
+    if (size >= (1ull << 20)) {
+        return false;
+    }
+    auto& buffer_cache = rasterizer.GetBufferCache();
+    auto* memory = Core::Memory::Instance();
+    const bool src_gpu = buffer_cache.IsRegionGpuModified(src.base_address, size);
+    if (src_gpu) {
+        // The GPU may hold the newest bytes of the source: they go into guest memory first.
+        buffer_cache.ReadMemory(src.base_address, size, false, true);
+    }
+    static thread_local std::vector<u8> staging;
+    staging.resize(size);
+    if (!memory->CopySparseMemory(src.base_address, staging.data(), size)) {
+        return false;
+    }
+    if (!memory->TryWriteBacking(dst.base_address, staging.data(), size)) {
+        return false;
+    }
+    buffer_cache.InvalidateMemory(dst.base_address, size, true);
+    rasterizer.GetTextureCache().InvalidateMemoryFromGPU(dst.base_address, size);
+    static std::atomic<u32> total{0}, from_gpu{0};
+    const u32 n = total.fetch_add(1, std::memory_order_relaxed) + 1;
+    const u32 g = from_gpu.fetch_add(src_gpu ? 1u : 0u, std::memory_order_relaxed) + (src_gpu ? 1u : 0u);
+    if (n <= 4 || (n & 4095) == 0) {
+        std::fprintf(stderr,
+                     "[uncharted-scalar-copy] shader=%llx src=0x%llx dst=0x%llx size=%llu src_gpu=%d "
+                     "(total %u, src_gpu %u)\n",
+                     static_cast<unsigned long long>(info.pgm_hash),
+                     static_cast<unsigned long long>(src.base_address),
+                     static_cast<unsigned long long>(dst.base_address),
+                     static_cast<unsigned long long>(size), src_gpu ? 1 : 0, n, g);
+    }
+    return true;
+}
+
+'''
+
+SCALAR_COPY_HLE_SWITCH = r'''    case SCALAR_COPY_SHADER_HASH:
+        return ExecuteScalarCopyHLE(info, cs_program, rasterizer, 1);
+    case SCALAR_COPY64_SHADER_HASH:
+        return ExecuteScalarCopyHLE(info, cs_program, rasterizer, 64);
+'''
+
+
+def patch_u2_scalar_copy_hle(root: Path) -> None:
+    """Port of the scalar copy HLE (see the C++ text in the function): guest-memory copies for
+    0x2d215c3b and 0x6a6422a9, idempotent, in shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp."""
+    path = root / "shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "ExecuteScalarCopyHLE" in text:
+        return
+    helper_anchor = "bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,\n"
+    switch_anchor = "    case COPY_SHADER_HASH:\n        return ExecuteCopyShaderHLE(info, cs_program, rasterizer);\n"
+    if text.count(helper_anchor) != 1 or text.count(switch_anchor) != 1:
+        raise SystemExit(f"scalar copy anchors are not unique in {path}")
+    text = text.replace(helper_anchor, SCALAR_COPY_HLE_FN + helper_anchor)
+    text = text.replace(switch_anchor, switch_anchor + SCALAR_COPY_HLE_SWITCH)
+    if "#include <atomic>" not in text:
+        text = text.replace("#include <vector>\n", "#include <atomic>\n#include <cstdio>\n#include <vector>\n", 1)
+    path.write_text(text, encoding="utf-8")
+    print(f"scalar copy HLE inserted ({path.name})")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="isolated GoW3 GPU source copy")
     args = parser.parse_args()
+    patch_uncharted_dma_trace(args.root)
+    patch_fault_trace_header(args.root)
+    patch_fault_trace_page_manager(args.root / "shadps4/video_core/page_manager.cpp")
+    patch_fault_trace_readback(args.root)
+    patch_readback_overlap_tracker_page(args.root)
     patch_flip_slot_trace(args.root)
     patch_info_nested_srt(args.root / "shadps4/shader_recompiler/info.h")
     cache = args.root / "shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp"
@@ -5699,6 +6293,9 @@ def main() -> None:
         else:
             raise SystemExit(f"could not find frame-capture flip boundary in {frame_capture}")
     frame_capture.write_text(frame_capture_text, encoding="utf-8")
+    patch_u2_ray_gather_barriers(args.root)
+    patch_draw_trace_flip_list_vbufnz(args.root)
+    patch_u2_scalar_copy_hle(args.root)
 
 
 if __name__ == "__main__":

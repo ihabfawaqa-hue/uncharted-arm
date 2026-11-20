@@ -2415,6 +2415,1004 @@ def patch_job_lock_wait_by_pattern(root: Path) -> None:
     raise SystemExit(f"job lock wait branch 0x{nop_pc:x} not found in the translated code")
 
 
+def patch_trace_io_counter(root: Path) -> None:
+    """UNCHARTED_TRACE_IO=1 (opt-in, off by default): once per second print one line
+    "[uncharted-io] t=<s> bytes=<cumulative> reads=<cumulative> mbps=<that second> top=<path> top_read=<bytes>",
+    where top is the open file with the largest single read in that second. Hooks: the guest read
+    helpers (buffer and iov, which cover read, pread, readv, preadv) account successful reads, and
+    shim_open records fd -> path only while the switch is on. A second with no reads is printed late,
+    on the next read after it, as a zero line."""
+    syscalls = root / "runtime/kernel/syscalls/ps4_syscalls.c"
+    raw = syscalls.read_bytes().decode("utf-8")
+    crlf = "\r\n" in raw
+    text = raw.replace("\r\n", "\n")
+    if "UNCHARTED_TRACE_IO" in text:
+        return
+    block = r'''/* UNCHARTED_TRACE_IO=1 (opt-in): per-second guest read volume, see patch_trace_io_counter. */
+#define UNCHARTED_IO_MAX_FD 4096
+static int uncharted_io_enabled = -1;
+static pthread_mutex_t uncharted_io_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char *uncharted_io_fd_path[UNCHARTED_IO_MAX_FD];
+static unsigned long long uncharted_io_total_bytes, uncharted_io_total_reads;
+static unsigned long long uncharted_io_sec_bytes, uncharted_io_sec_reads;
+static unsigned long long uncharted_io_top_len;
+static int uncharted_io_top_fd = -1;
+static long long uncharted_io_t0_ns = -1, uncharted_io_sec_ns = -1;
+
+static int uncharted_io_on(void) {
+  if (uncharted_io_enabled < 0) {
+    const char *e = getenv("UNCHARTED_TRACE_IO");
+    uncharted_io_enabled = (e && e[0] == '1') ? 1 : 0;
+  }
+  return uncharted_io_enabled;
+}
+
+static long long uncharted_io_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+}
+
+/* Called with uncharted_io_mutex held. */
+static void uncharted_io_print_second(long long sec_start_ns) {
+  const char *top = "(none)";
+  if (uncharted_io_top_fd >= 0 && uncharted_io_top_fd < UNCHARTED_IO_MAX_FD &&
+      uncharted_io_fd_path[uncharted_io_top_fd]) {
+    top = uncharted_io_fd_path[uncharted_io_top_fd];
+  }
+  fprintf(stderr, "[uncharted-io] t=%lld bytes=%llu reads=%llu mbps=%.2f top=%s top_read=%llu\n",
+          (sec_start_ns - uncharted_io_t0_ns) / 1000000000LL, uncharted_io_total_bytes,
+          uncharted_io_total_reads, (double)uncharted_io_sec_bytes / 1048576.0, top,
+          uncharted_io_top_len);
+  fflush(stderr);
+}
+
+static void uncharted_io_account(int fd, ssize_t n) {
+  if (n <= 0 || !uncharted_io_on()) return;
+  long long now = uncharted_io_now_ns();
+  pthread_mutex_lock(&uncharted_io_mutex);
+  if (uncharted_io_t0_ns < 0) {
+    uncharted_io_t0_ns = now;
+    uncharted_io_sec_ns = now;
+  }
+  while (now - uncharted_io_sec_ns >= 1000000000LL) {
+    uncharted_io_print_second(uncharted_io_sec_ns);
+    uncharted_io_sec_ns += 1000000000LL;
+    uncharted_io_sec_bytes = 0;
+    uncharted_io_sec_reads = 0;
+    uncharted_io_top_len = 0;
+    uncharted_io_top_fd = -1;
+  }
+  uncharted_io_total_bytes += (unsigned long long)n;
+  uncharted_io_total_reads++;
+  uncharted_io_sec_bytes += (unsigned long long)n;
+  uncharted_io_sec_reads++;
+  if ((unsigned long long)n > uncharted_io_top_len) {
+    uncharted_io_top_len = (unsigned long long)n;
+    uncharted_io_top_fd = fd;
+  }
+  pthread_mutex_unlock(&uncharted_io_mutex);
+}
+
+static void uncharted_io_note_open(int fd, const char *path) {
+  if (fd < 0 || fd >= UNCHARTED_IO_MAX_FD || !uncharted_io_on()) return;
+  pthread_mutex_lock(&uncharted_io_mutex);
+  free(uncharted_io_fd_path[fd]);
+  uncharted_io_fd_path[fd] = path ? strdup(path) : NULL;
+  pthread_mutex_unlock(&uncharted_io_mutex);
+}
+
+static ssize_t uncharted_read_guest_buffer(GuestContext *ctx, int fd,'''
+    text = _once(text,
+                 "static ssize_t uncharted_read_guest_buffer(GuestContext *ctx, int fd,",
+                 block,
+                 syscalls)
+    text = _once(text,
+                 "  if (ret > 0) {\n    const int copied = read_only_mapping",
+                 "  if (ret > 0) {\n    uncharted_io_account(fd, ret);\n    const int copied = read_only_mapping",
+                 syscalls)
+    text = _once(text,
+                 "  if (ret > 0) {\n    size_t remaining = (size_t)ret;",
+                 "  if (ret > 0) {\n    uncharted_io_account(fd, ret);\n    size_t remaining = (size_t)ret;",
+                 syscalls)
+    text = _once(text,
+                 r'''  printf("[ps4-sys] open: '%s' (resolved='%s', flags=0x%x) -> fd=%d\n",''',
+                 r'''  uncharted_io_note_open(ret, actual_path);
+  printf("[ps4-sys] open: '%s' (resolved='%s', flags=0x%x) -> fd=%d\n",''',
+                 syscalls)
+    if crlf:
+        text = text.replace("\n", "\r\n")
+    syscalls.write_bytes(text.encode("utf-8"))
+
+
+SLOT_TRACE_READ_PC = 0xA93B65      # MOVSXD RSI,[R13+R14+0x55d8]: guarded read, checked at 0xa93b72 (JAE)
+SLOT_TRACE_GUARD_USE_PC = 0xA93B6D  # first instruction after the guarded read
+SLOT_TRACE_RELOAD_PC = 0xA93CEF     # MOV EAX,[R13+R14+0x55d8]: unguarded re-read feeding IMUL RSI,RAX,0x4b0
+SLOT_TRACE_IMUL_PC = 0xA93CF7
+# (site pc, call target register or immediate); the hook sits before the call's push (sub x26,x26,#8).
+SLOT_TRACE_CALL_SITES = ((0xA93BC8, "x21"), (0xA93BEF, "x0"), (0xA93C79, "x19"), (0xA93CBC, "#0x4d7310"))
+
+
+def _inject_slot_trace_helper(syscalls: Path) -> None:
+    """C side of the fn_0xa93740 slot hooks, appended to the syscalls file (like _inject_job_lock_helper)."""
+    source = syscalls.read_text(encoding="utf-8")
+    if "void uncharted_slot_guard(uint64_t" in source:
+        return
+    source += r'''
+
+/* fn_0xa93740 (U2) reads the 32-bit slot [R13+R14+0x55d8] twice: guarded at 0xa93b65 (checked against the
+ * count at [RCX+8] at 0xa93b72), then again unguarded at 0xa93cef after indirect calls; the result feeds
+ * IMUL RSI,RAX,0x4b0. The translated code calls these helpers only while uncharted_slot_guard_on is set.
+ * UNCHARTED_TRACE_SLOT=1 logs a reload that differs from the guarded value or is out of range (with the
+ * indirect calls made in between). UNCHARTED_SLOT_REUSE_GUARDED=1 (experiment, off by default) returns the
+ * guarded value instead of the reload when it still passes the bounds check and the slot and RCX are unchanged. */
+unsigned char uncharted_slot_guard_on = 0;
+static unsigned char uncharted_slot_trace_on = 0;
+static unsigned char uncharted_slot_reuse_on = 0;
+static unsigned uncharted_slot_events = 0;
+
+static _Thread_local struct {
+  int armed;
+  uint64_t slot, rcx, r13, r14, rbp;
+  uint32_t value, count;
+  unsigned ncalls;
+  uint64_t call_site[8], call_target[8];
+} uncharted_slot_rec;
+
+/* Called from recomp_init_runtime (the runtime's constructors do not run in this binary: no __mod_init_func). */
+void uncharted_slot_configure(void) {
+  const char *trace = getenv("UNCHARTED_TRACE_SLOT");
+  const char *reuse = getenv("UNCHARTED_SLOT_REUSE_GUARDED");
+  uncharted_slot_trace_on = trace && trace[0] == '1';
+  uncharted_slot_reuse_on = reuse && reuse[0] == '1';
+  uncharted_slot_guard_on = uncharted_slot_trace_on || uncharted_slot_reuse_on;
+  if (uncharted_slot_guard_on)
+    fprintf(stderr, "[uncharted-slot] armed trace=%d reuse=%d (startup)\n",
+            uncharted_slot_trace_on, uncharted_slot_reuse_on);
+}
+
+static uint32_t uncharted_slot_count(GuestContext *ctx, uint64_t rcx) {
+  uint32_t count = 0xffffffffu;
+  if (ctx && rcx + 12 <= ctx->mem_size) memcpy(&count, ctx->mem_base + rcx + 8, sizeof(count));
+  return count;
+}
+
+void uncharted_slot_guard(uint64_t slot, uint64_t value, uint64_t rcx, uint64_t r13, uint64_t r14, uint64_t rbp) {
+  GuestContext *ctx = recomp_get_current_ctx();
+  static int uncharted_slot_announced = 0;
+  if (!uncharted_slot_announced) {
+    uncharted_slot_announced = 1;
+    fprintf(stderr, "[uncharted-slot] armed trace=%d reuse=%d (first guarded read of fn_0xa93740 slot)\n",
+            uncharted_slot_trace_on, uncharted_slot_reuse_on);
+  }
+  uncharted_slot_rec.armed = 1;
+  uncharted_slot_rec.slot = slot;
+  uncharted_slot_rec.rcx = rcx;
+  uncharted_slot_rec.r13 = r13;
+  uncharted_slot_rec.r14 = r14;
+  uncharted_slot_rec.rbp = rbp;
+  uncharted_slot_rec.value = (uint32_t)value;
+  uncharted_slot_rec.count = uncharted_slot_count(ctx, rcx);
+  uncharted_slot_rec.ncalls = 0;
+}
+
+void uncharted_slot_note_call(uint64_t target, uint64_t site) {
+  if (!uncharted_slot_rec.armed || uncharted_slot_rec.ncalls >= 8) return;
+  uncharted_slot_rec.call_site[uncharted_slot_rec.ncalls] = site;
+  uncharted_slot_rec.call_target[uncharted_slot_rec.ncalls] = target;
+  uncharted_slot_rec.ncalls++;
+}
+
+uint64_t uncharted_slot_reload(uint64_t slot, uint64_t value, uint64_t rcx) {
+  GuestContext *ctx = recomp_get_current_ctx();
+  if (!uncharted_slot_rec.armed) return value;
+  uncharted_slot_rec.armed = 0;
+  const uint32_t now = (uint32_t)value;
+  const uint32_t count_now = uncharted_slot_count(ctx, rcx);
+  const int changed = now != uncharted_slot_rec.value;
+  const int out_of_range = now >= count_now;
+  const int moved = slot != uncharted_slot_rec.slot || rcx != uncharted_slot_rec.rcx;
+  if (uncharted_slot_trace_on && (changed || out_of_range || moved) && uncharted_slot_events < 200) {
+    uncharted_slot_events++;
+    uint64_t ret = 0;
+    if (ctx && uncharted_slot_rec.rbp && uncharted_slot_rec.rbp + 16 <= ctx->mem_size)
+      memcpy(&ret, ctx->mem_base + uncharted_slot_rec.rbp + 8, sizeof(ret));
+    fprintf(stderr,
+            "[uncharted-slot] reload event %u: slot=0x%llx guarded=0x%x now=0x%x count=0x%x changed=%d out_of_range=%d moved=%d "
+            "rcx=0x%llx r13=0x%llx r14=0x%llx rbp=0x%llx caller=0x%llx thread=%llu reuse=%d calls=%u\n",
+            uncharted_slot_events, (unsigned long long)slot, uncharted_slot_rec.value, now, count_now,
+            changed, out_of_range, moved, (unsigned long long)rcx, (unsigned long long)uncharted_slot_rec.r13,
+            (unsigned long long)uncharted_slot_rec.r14, (unsigned long long)uncharted_slot_rec.rbp,
+            (unsigned long long)ret, (unsigned long long)(ctx ? ctx->thread_id : 0), uncharted_slot_reuse_on,
+            uncharted_slot_rec.ncalls);
+    for (unsigned i = 0; i < uncharted_slot_rec.ncalls; i++)
+      fprintf(stderr, "[uncharted-slot]   call %u: site=0x%llx target=0x%llx\n", i,
+              (unsigned long long)uncharted_slot_rec.call_site[i], (unsigned long long)uncharted_slot_rec.call_target[i]);
+    if (ctx && slot >= 32 && slot + 32 <= ctx->mem_size) {
+      /* 64 bytes around the slot (guest slot-32..slot+31), as words, to see what the object looks like */
+      for (int w = 0; w < 16; w++) {
+        uint32_t word = 0;
+        memcpy(&word, ctx->mem_base + slot - 32 + 4 * w, sizeof(word));
+        fprintf(stderr, "[uncharted-slot]   dump +%d (slot%+d): 0x%08x%s", 4 * w, 4 * w - 32, word,
+                (w % 4 == 3) ? "\n" : "  ");
+      }
+    }
+  }
+  if (uncharted_slot_reuse_on) {
+    static unsigned uses = 0, changed = 0;
+    uses++;
+    const int substitute = !out_of_range && slot == uncharted_slot_rec.slot &&
+                           rcx == uncharted_slot_rec.rcx && uncharted_slot_rec.value < count_now;
+    if (substitute && uncharted_slot_rec.value != now) {
+      changed++;
+      if (changed <= 5)
+        fprintf(stderr, "[uncharted-slot] reuse substituted: reloaded=0x%x used=0x%x count=0x%x (change %u)\n",
+                now, uncharted_slot_rec.value, count_now, changed);
+    }
+    if (uses % 1000 == 0)
+      fprintf(stderr, "[uncharted-slot] reuse uses=%u substitutions_changed_value=%u\n", uses, changed);
+    if (substitute) return uncharted_slot_rec.value;
+  }
+  return now;
+}
+'''
+    syscalls.write_text(source, encoding="utf-8")
+
+
+def _movz_movk(register: str, value: int) -> list[str]:
+    """Load a 32-bit constant into a register (mov #imm is not encodable for these values)."""
+    lines = [f"    movz {register}, #{value & 0xFFFF:#x}\n"]
+    if value >> 16:
+        lines.append(f"    movk {register}, #{(value >> 16) & 0xFFFF:#x}, lsl #16\n")
+    return lines
+
+
+def _slot_trace_hook(tag: str, symbol: str, args: list[str], keep_result: bool = False,
+                     pre: list[str] | None = None) -> list[str]:
+    """Guarded call of a slot helper: a single flag load and branch when the switches are off."""
+    skip = f"L_uncharted_slot_{tag}_skip"
+    body = _arm64_preserving_call_result_x0(symbol, args) if keep_result else _arm64_preserving_trace_call(symbol, args)
+    lines = [
+        "    // uncharted-slot hook (UNCHARTED_TRACE_SLOT / UNCHARTED_SLOT_REUSE_GUARDED; off costs one load and branch)\n",
+        "    adrp x7, _uncharted_slot_guard_on@PAGE\n",
+        "    ldrb w7, [x7, _uncharted_slot_guard_on@PAGEOFF]\n",
+        f"    cbz w7, {skip}\n",
+    ]
+    lines += list(pre or [])
+    lines += body.splitlines(keepends=True)
+    if keep_result:
+        lines.append("    mov w19, w0\n")
+    lines.append(f"{skip}:\n")
+    return lines
+
+
+def patch_slot_trace_hooks(root: Path) -> None:
+    """U2 fn_0xa93740 slot diagnostics and experiment (opt-in, off by default), see _inject_slot_trace_helper.
+
+    The hooks go into code_*.s (the source; ninja regenerates code_*.opt.s with peephole_guest, which is what
+    the link uses). Guard after the guarded read (0xa93b65), notes before each call in the window, and the
+    reload check, which with UNCHARTED_SLOT_REUSE_GUARDED=1 keeps the guarded value (bounds-checked).
+    """
+    _inject_slot_trace_helper(root / "runtime/kernel/syscalls/ps4_syscalls.c")
+    for path in _guest_source_files(root):
+        text = path.read_text(encoding="utf-8")
+        if f"// 0x{SLOT_TRACE_READ_PC:x}:" not in text:
+            continue
+        if "uncharted-slot hook" in text:
+            return
+        lines = text.splitlines(keepends=True)
+        inserts: list[tuple[int, list[str]]] = []
+        guard_hits = _comment_lines(lines, SLOT_TRACE_GUARD_USE_PC)
+        if len(guard_hits) != 1:
+            raise SystemExit(f"slot guard site 0x{SLOT_TRACE_GUARD_USE_PC:x} is not unique in {path}")
+        inserts.append((guard_hits[0], _slot_trace_hook(
+            "guard", "uncharted_slot_guard", ["x16", "x23", "x21", "x13", "x14", "x25"])))
+        for pc, target in SLOT_TRACE_CALL_SITES:
+            hits = _comment_lines(lines, pc)
+            if len(hits) != 1:
+                raise SystemExit(f"slot trace call site 0x{pc:x} is not unique in {path}")
+            at = next((j for j in range(hits[0] + 1, min(hits[0] + 8, len(lines)))
+                       if lines[j].lstrip().startswith("sub x26, x26, #8")), -1)
+            if at < 0:
+                raise SystemExit(f"call push not found after 0x{pc:x} in {path}")
+            pre = _movz_movk("x16", pc)
+            if target.startswith("#"):
+                pre = _movz_movk("x0", int(target[1:], 0)) + pre
+                target = "x0"
+            inserts.append((at, _slot_trace_hook(f"call_{pc:x}", "uncharted_slot_note_call", [target, "x16"], pre=pre)))
+        reload_hits = _comment_lines(lines, SLOT_TRACE_RELOAD_PC)
+        imul_hits = _comment_lines(lines, SLOT_TRACE_IMUL_PC)
+        if len(reload_hits) != 1 or len(imul_hits) != 1:
+            raise SystemExit(f"slot reload site 0x{SLOT_TRACE_RELOAD_PC:x} is not unique in {path}")
+        inserts.append((imul_hits[0], _slot_trace_hook("reload", "uncharted_slot_reload", ["x16", "x19", "x21"], keep_result=True)))
+        for at, block in sorted(inserts, key=lambda item: item[0], reverse=True):
+            lines[at:at] = block
+        path.write_text("".join(lines), encoding="utf-8")
+        print(f"slot trace hooks: {len(inserts)} sites ({path.name})")
+        return
+    raise SystemExit(f"slot trace guard site 0x{SLOT_TRACE_READ_PC:x} not found in the translated code")
+
+
+PROTECT_HELPERS_ADAPTER = r'''/* uncharted-arm UNCHARTED_TRACE_PROTECT=1 (opt-in, zero cost off): logs the host protection of
+ * GPU-tracked guest ranges. UNCHARTED_TRACE_PROTECT_ADDR=<hex> selects ranges that contain that
+ * guest address; without it only requests with an unaligned guest address or end are logged. */
+static int uncharted_env_flag(const char *name) {
+  const char *value = getenv(name);
+  return value && value[0] == '1';
+}
+static int uncharted_protect_trace_on(void) {
+  static int on = -1;
+  if (on < 0) on = uncharted_env_flag("UNCHARTED_TRACE_PROTECT");
+  return on;
+}
+static int uncharted_protect_trace_match(uint64_t address, uint64_t size, uint64_t start,
+                                         uint64_t end) {
+  static int have = -1;
+  static uint64_t focus;
+  if (have < 0) {
+    const char *value = getenv("UNCHARTED_TRACE_PROTECT_ADDR");
+    have = value && value[0];
+    focus = have ? strtoull(value, NULL, 16) : 0;
+  }
+  if (have) return focus >= start && focus < end;
+  const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+  return (address & (page - 1)) != 0 || ((address + size) & (page - 1)) != 0;
+}
+static void uncharted_protect_trace_log(GuestContext *ctx, const char *stage, uint64_t address,
+                                        uint64_t size, int read, int write, uint64_t start,
+                                        uint64_t end, int result, int err) {
+  fprintf(stderr,
+          "[uncharted-trace-protect] %s gpu_protect req=%#llx+%#llx read=%d write=%d "
+          "host=%#llx+%#llx result=%d errno=%d\n",
+          stage, (unsigned long long)address, (unsigned long long)size, read, write,
+          (unsigned long long)start, (unsigned long long)(end - start), result, err);
+  GuestContext *proc = process_context(ctx);
+  if (proc) {
+    for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
+      if (e->is_free || e->addr >= end || e->addr + e->size <= start) continue;
+      fprintf(stderr, "[uncharted-trace-protect]   vma=%#llx+%#llx guest_prot=%d\n",
+              (unsigned long long)e->addr, (unsigned long long)e->size, e->prot);
+    }
+  }
+  fflush(stderr);
+}
+'''
+
+PROTECT_HELPERS_INWARD = r'''/* uncharted-arm UNCHARTED_PROTECT_INWARD=1 (opt-in): a request that removes access rounds inward
+ * to whole host pages; partial host pages keep their current protection. Requests that add access
+ * still round outward. */
+static int uncharted_protect_inward_on(void) {
+  static int on = -1;
+  if (on < 0) on = uncharted_env_flag("UNCHARTED_PROTECT_INWARD");
+  return on;
+}
+'''
+
+GUEST_GPU_PROTECT_HEADER = "static int guest_gpu_protect(void *user_context, uint64_t address, uint64_t size,\n                             int read, int write) {\n"
+
+
+def patch_protect_trace_adapter(root: Path) -> None:
+    """UNCHARTED_TRACE_PROTECT: log every host protection change that guest_gpu_protect makes.
+
+    The GPU tracker is the only caller that changes host page protection in this runtime (sceKernel
+    Mprotect is bookkeeping only), so this covers every host-level RW/RO transition of guest memory.
+    Logs the request, the rounded host range, the mprotect result and errno, and the guest VMAs that
+    overlap the range with their guest protection (read under the lease). Idempotent.
+    """
+    path = root / "runtime/core/gow3gpu_runtime_adapter.c"
+    text = path.read_text(encoding="utf-8")
+    if "uncharted_protect_trace_on" in text:
+        return
+    text = _once(text, "#include <errno.h>\n", "#include <errno.h>\n#include <stdio.h>\n", path)
+    text = _once(text, GUEST_GPU_PROTECT_HEADER, PROTECT_HELPERS_ADAPTER + GUEST_GPU_PROTECT_HEADER, path)
+    text = _once(text,
+                 "  if (!recomp_guest_gpu_memory_acquire(ctx, start, (size_t)(end - start),\n"
+                 "                                       PROT_READ, &lease))\n"
+                 "    return 0;\n",
+                 "  if (!recomp_guest_gpu_memory_acquire(ctx, start, (size_t)(end - start),\n"
+                 "                                       PROT_READ, &lease)) {\n"
+                 "    if (uncharted_protect_trace_on() &&\n"
+                 "        uncharted_protect_trace_match(address, size, start, end))\n"
+                 "      uncharted_protect_trace_log(ctx, \"acquire-failed\", address, size, read, write,\n"
+                 "                                  start, end, -1, 0);\n"
+                 "    return 0;\n"
+                 "  }\n",
+                 path)
+    text = _once(text,
+                 "  const int result = mprotect(lease.host_pointer, (size_t)(end - start),\n"
+                 "                              protection);\n"
+                 "  recomp_guest_memory_release(&lease);\n"
+                 "  return result == 0;\n",
+                 "  const int result = mprotect(lease.host_pointer, (size_t)(end - start),\n"
+                 "                              protection);\n"
+                 "  const int saved_errno = errno;\n"
+                 "  if (uncharted_protect_trace_on() &&\n"
+                 "      uncharted_protect_trace_match(address, size, start, end))\n"
+                 "    uncharted_protect_trace_log(ctx, \"mprotect\", address, size, read, write,\n"
+                 "                                start, end, result, saved_errno);\n"
+                 "  recomp_guest_memory_release(&lease);\n"
+                 "  errno = saved_errno;\n"
+                 "  return result == 0;\n",
+                 path)
+    path.write_text(text, encoding="utf-8")
+
+
+def patch_protect_inward(root: Path) -> None:
+    """UNCHARTED_PROTECT_INWARD=1: removals round inward to whole host pages (opt-in). Idempotent.
+
+    Partial host pages at either end keep their protection; additions still round outward. Guest
+    protection bookkeeping (sceKernelMprotect extents, sceKernelVirtualQuery) is unchanged, so the
+    guest still sees the 4 KiB-granular request it made.
+    """
+    path = root / "runtime/core/gow3gpu_runtime_adapter.c"
+    text = path.read_text(encoding="utf-8")
+    if "uncharted_protect_inward_on" in text:
+        return
+    if "uncharted_protect_trace_on" not in text:
+        patch_protect_trace_adapter(root)
+        text = path.read_text(encoding="utf-8")
+    text = _once(text, GUEST_GPU_PROTECT_HEADER, PROTECT_HELPERS_INWARD + GUEST_GPU_PROTECT_HEADER, path)
+    text = _once(text,
+                 "  const uint64_t start = address & ~(page_size - 1);\n"
+                 "  const uint64_t end_unaligned = address + size;\n"
+                 "  if (end_unaligned > UINT64_MAX - (page_size - 1)) return 0;\n"
+                 "  const uint64_t end = (end_unaligned + page_size - 1) & ~(page_size - 1);\n",
+                 "  uint64_t start = address & ~(page_size - 1);\n"
+                 "  const uint64_t end_unaligned = address + size;\n"
+                 "  if (end_unaligned > UINT64_MAX - (page_size - 1)) return 0;\n"
+                 "  uint64_t end = (end_unaligned + page_size - 1) & ~(page_size - 1);\n"
+                 "  if (uncharted_protect_inward_on() && (!read || !write)) {\n"
+                 "    start = (address + page_size - 1) & ~(page_size - 1);\n"
+                 "    end = end_unaligned & ~(page_size - 1);\n"
+                 "    if (end <= start) return 1; /* no whole host page: partial pages keep their state */\n"
+                 "  }\n",
+                 path)
+    path.write_text(text, encoding="utf-8")
+
+
+def patch_protect_trace_mprotect(root: Path) -> None:
+    """UNCHARTED_TRACE_PROTECT: log guest sceKernelMprotect requests and the extents they change.
+
+    Bookkeeping only (no host call); shows which guest call set the protection of a tracked page.
+    Idempotent.
+    """
+    path = root / "runtime/kernel/memory/ps4_direct_mem.c"
+    text = path.read_text(encoding="utf-8")
+    if "uncharted_mprotect_traced" in text:
+        return
+    helper = r'''/* uncharted-arm UNCHARTED_TRACE_PROTECT=1 (opt-in): see patch_protect_trace_mprotect. */
+static int uncharted_mprotect_traced(uint64_t vaddr, uint64_t size, uint64_t start, uint64_t end) {
+    static int on = -1;
+    static int have;
+    static uint64_t focus;
+    if (on < 0) {
+        const char *t = getenv("UNCHARTED_TRACE_PROTECT");
+        on = t && t[0] == '1';
+        const char *f = getenv("UNCHARTED_TRACE_PROTECT_ADDR");
+        have = f && f[0];
+        focus = have ? strtoull(f, NULL, 16) : 0;
+    }
+    if (!on) return 0;
+    if (have) return focus >= start && focus < end;
+    return (vaddr & 0x3fffULL) != 0 || ((vaddr + size) & 0x3fffULL) != 0;
+}
+
+int sceKernelMprotect(GuestContext *ctx, const void *addr, size_t size, int prot) {
+'''
+    text = _once(text, "int sceKernelMprotect(GuestContext *ctx, const void *addr, size_t size, int prot) {\n",
+                 helper, path)
+    text = _once(text,
+                 "    size_t aligned_size = ((size + (vaddr - aligned_addr)) + 0x3fffULL) & ~0x3fffULL;\n",
+                 "    size_t aligned_size = ((size + (vaddr - aligned_addr)) + 0x3fffULL) & ~0x3fffULL;\n"
+                 "    const int traced = uncharted_mprotect_traced(vaddr, size, aligned_addr,\n"
+                 "                                                 aligned_addr + aligned_size);\n"
+                 "    if (traced)\n"
+                 "        fprintf(stderr, \"[uncharted-trace-protect] guest sceKernelMprotect req=%#llx+%#llx prot=%d host=%#llx+%#llx\\n\",\n"
+                 "                (unsigned long long)vaddr, (unsigned long long)size, prot,\n"
+                 "                (unsigned long long)aligned_addr, (unsigned long long)aligned_size);\n",
+                 path)
+    text = _once(text,
+                 "            curr->prot = prot;\n",
+                 "            if (traced)\n"
+                 "                fprintf(stderr, \"[uncharted-trace-protect]   vma=%#llx+%#llx prot %d -> %d\\n\",\n"
+                 "                        (unsigned long long)curr->addr, (unsigned long long)curr->size,\n"
+                 "                        curr->prot, prot);\n"
+                 "            curr->prot = prot;\n",
+                 path)
+    path.write_text(text, encoding="utf-8")
+
+
+CRASH_DUMP_HELPER = r'''static int crash_dump_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *value = getenv("UNCHARTED_CRASH_DUMP");
+    enabled = value && value[0] == '1';
+  }
+  return enabled;
+}
+
+/* UNCHARTED_CRASH_DUMP=1 (opt-in, zero cost off): hex and float dump of guest memory at a fatal fault. */
+static void crash_dump_range(const char *label, uint64_t guest, uint64_t bytes) {
+  GuestContext *ctx = g_current_ctx;
+  if (!ctx || !ctx->mem_base || guest > ctx->mem_size || bytes > ctx->mem_size - guest) {
+    fprintf(stderr, "[crash-dump] %s guest=0x%llx: outside guest memory\n", label, (unsigned long long)guest);
+    return;
+  }
+  const uint8_t *p = ctx->mem_base + guest;
+  fprintf(stderr, "[crash-dump] %s guest=0x%llx bytes=%llu\n", label, (unsigned long long)guest,
+          (unsigned long long)bytes);
+  for (uint64_t off = 0; off < bytes; off += 16) {
+    uint32_t w[4] = {0, 0, 0, 0};
+    const uint64_t n = (bytes - off < 16) ? bytes - off : 16;
+    memcpy(w, p + off, n);
+    float f[4];
+    memcpy(f, w, sizeof(f));
+    fprintf(stderr, "[crash-dump]  +%04llx: %08x %08x %08x %08x | %g %g %g %g\n", (unsigned long long)off,
+            w[0], w[1], w[2], w[3], f[0], f[1], f[2], f[3]);
+  }
+}
+
+'''
+
+CRASH_DUMP_CALL = r'''      if (crash_dump_enabled()) {
+        const uint64_t r13 = x[13], r14 = x[14], rcx = x[21], rsi = x[23];
+        const uint64_t slot = r13 + r14 + 0x55d8;
+        fprintf(stderr, "[crash-dump] R13=0x%llx R14=0x%llx R13+R14=0x%llx slot=0x%llx RCX=0x%llx RSI=0x%llx index=0x%llx\n",
+                (unsigned long long)r13, (unsigned long long)r14, (unsigned long long)(r13 + r14),
+                (unsigned long long)slot, (unsigned long long)rcx, (unsigned long long)rsi,
+                (unsigned long long)(rsi / 0x4b0));
+        crash_dump_range("slot-64..slot+64", slot - 64, 128);
+        crash_dump_range("RCX+8 (count word)", rcx + 8, 4);
+        crash_dump_range("RCX table head", rcx, 0x40);
+        crash_dump_range("R13", r13, 64);
+        crash_dump_range("R13+R14", r13 + r14, 64);
+      }
+'''
+
+
+def patch_crash_dump(root: Path) -> None:
+    """UNCHARTED_CRASH_DUMP=1 (opt-in): at a fatal fault in guest code, dump memory around the fn_0xa93740 slot.
+
+    Inserted into runtime/core/recomp_runtime.c: a helper before crash_handler and a call inside the
+    live-register block. Off costs one cached getenv at the fault, nothing on the hot path.
+    """
+    path = root / "runtime/core/recomp_runtime.c"
+    text = path.read_text(encoding="utf-8")
+    if "crash_dump_enabled" in text:
+        return
+    handler = "static void crash_handler(int sig, siginfo_t *si, void *ucontext) {\n"
+    live = "      if (x[28] == (uint64_t)(uintptr_t)g_current_ctx->mem_base && x[26] < g_current_ctx->mem_size) {\n"
+    if text.count(handler) != 1 or text.count(live) != 1:
+        raise SystemExit(f"crash handler anchors are not unique in {path}")
+    text = text.replace(handler, CRASH_DUMP_HELPER + handler)
+    text = text.replace(live, CRASH_DUMP_CALL + live)
+    path.write_text(text, encoding="utf-8")
+    print(f"crash dump inserted ({path.name})")
+
+
+UNCHARTED_WATCH_HELPER = r'''
+
+/* UNCHARTED_WATCH=<hexaddr>:<len>[,<hexaddr>:<len>...] (opt-in, zero cost off): a host thread polls the guest
+ * ranges every ~1 ms and prints one line per changed 32-bit word: CLOCK_MONOTONIC ms (the same clock as
+ * "[flip-rate] ... mono_ms="), range, offset, old and new word (hex and float). At most 400 lines per range. */
+#define UNCHARTED_WATCH_MAX 8
+#define UNCHARTED_WATCH_LINES 5000
+struct uncharted_watch_range {
+  uint64_t addr, len;
+  uint8_t *snap;
+  unsigned lines;
+};
+static struct uncharted_watch_range uncharted_watch_ranges[UNCHARTED_WATCH_MAX];
+static int uncharted_watch_count = 0;
+static uint8_t *uncharted_watch_base = NULL;
+static uint64_t uncharted_watch_size = 0;
+
+static long long uncharted_watch_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void *uncharted_watch_thread(void *arg) {
+  (void)arg;
+  for (;;) {
+    usleep(1000);
+    for (int i = 0; i < uncharted_watch_count; i++) {
+      struct uncharted_watch_range *r = &uncharted_watch_ranges[i];
+      uint8_t *now = uncharted_watch_base + r->addr;
+      if (memcmp(r->snap, now, (size_t)r->len) == 0) continue;
+      for (uint64_t off = 0; off + 4 <= r->len; off += 4) {
+        uint32_t oldw, neww;
+        float oldf, newf;
+        memcpy(&oldw, r->snap + off, 4);
+        memcpy(&neww, now + off, 4);
+        if (oldw == neww) continue;
+        memcpy(&oldf, &oldw, 4);
+        memcpy(&newf, &neww, 4);
+        if (r->lines < UNCHARTED_WATCH_LINES) {
+          r->lines++;
+          fprintf(stderr, "[uncharted-watch] mono_ms=%lld range=0x%llx off=+0x%llx old=0x%08x (%g) new=0x%08x (%g)\n",
+                  uncharted_watch_ms(), (unsigned long long)r->addr, (unsigned long long)off, oldw, oldf, neww, newf);
+        }
+      }
+      memcpy(r->snap, now, (size_t)r->len);
+    }
+  }
+  return NULL;
+}
+
+void uncharted_watch_start(uint8_t *mem_base, uint64_t mem_size) {
+  const char *spec = getenv("UNCHARTED_WATCH");
+  if (!spec || !*spec) return;
+  uncharted_watch_base = mem_base;
+  uncharted_watch_size = mem_size;
+  const char *p = spec;
+  while (*p && uncharted_watch_count < UNCHARTED_WATCH_MAX) {
+    char *end = NULL;
+    unsigned long long addr = strtoull(p, &end, 0);
+    if (end == p || *end != ':') break;
+    p = end + 1;
+    unsigned long long len = strtoull(p, &end, 0);
+    if (end == p) break;
+    p = end;
+    if (addr + len <= mem_size && len >= 4) {
+      struct uncharted_watch_range *r = &uncharted_watch_ranges[uncharted_watch_count++];
+      r->addr = addr;
+      r->len = len;
+      r->snap = (uint8_t *)malloc((size_t)len);
+      if (r->snap) memcpy(r->snap, mem_base + addr, (size_t)len);
+      fprintf(stderr, "[uncharted-watch] start range=0x%llx len=0x%llx first_word=0x%08x\n", addr, len,
+              r->snap ? *(uint32_t *)r->snap : 0u);
+    }
+    if (*p == ',') p++;
+  }
+  pthread_t thread;
+  if (uncharted_watch_count > 0 && pthread_create(&thread, NULL, uncharted_watch_thread, NULL) == 0)
+    pthread_detach(thread);
+}
+'''
+
+
+def patch_uncharted_watch(root: Path) -> None:
+    """UNCHARTED_WATCH=<addr>:<len>[,...] (opt-in): poll guest ranges and print word changes (see the helper)."""
+    syscalls = root / "runtime/kernel/syscalls/ps4_syscalls.c"
+    source = syscalls.read_text(encoding="utf-8")
+    if "void uncharted_watch_start(uint8_t *mem_base" not in source:
+        syscalls.write_text(source + UNCHARTED_WATCH_HELPER, encoding="utf-8")
+    path = root / "runtime/core/recomp_runtime.c"
+    text = path.read_text(encoding="utf-8")
+    if "uncharted_watch_start(" in text:
+        return
+    anchor = "  ctx->mem_size = guest_mem_sz;\n"
+    if text.count(anchor) != 1:
+        raise SystemExit(f"guest memory size anchor is not unique in {path}")
+    text = text.replace(anchor, anchor + "  {\n    void uncharted_watch_start(uint8_t *mem_base, uint64_t mem_size);\n"
+                                 "    uncharted_watch_start(mem, guest_mem_sz);\n  }\n")
+    path.write_text(text, encoding="utf-8")
+    print(f"watch start inserted ({path.name})")
+
+
+SLOT_SKIP_HELPER = r'''
+
+/* Sentinel path of fn_0xa93740 (U2): the branch taken when slot_a = [R13+R14+0x55d4] == -1 reloads
+ * slot_b = [R13+R14+0x55d8] with no bounds check, multiplies by 0x4b0 and uses the global record table.
+ * In the crashes slot_b held float bit patterns. The translated code (code_148.s, before the IMUL at 0xa93cf7)
+ * compares slot_b with uncharted_slot_skip_limit and, when it is at or above it, logs and jumps to the existing
+ * continuation L_fn_0xa93740_loc_0xa93ed0 (the same continuation the guarded path uses for invalid indices).
+ * UNCHARTED_SLOT_LIMIT=<n> sets the limit (default 0x1000); UNCHARTED_SLOT_SKIP_BAD=0 disables the check. */
+uint32_t uncharted_slot_skip_limit = 0x1000u;
+
+void uncharted_slot_skip_configure(void) {
+  const char *skip = getenv("UNCHARTED_SLOT_SKIP_BAD");
+  const char *limit = getenv("UNCHARTED_SLOT_LIMIT");
+  if (skip && skip[0] == '0') uncharted_slot_skip_limit = 0xffffffffu;
+  if (limit && *limit) uncharted_slot_skip_limit = (uint32_t)strtoul(limit, NULL, 0);
+  fprintf(stderr, "[uncharted-skip] configured limit=0x%x skip_bad=%d\n", uncharted_slot_skip_limit,
+          !(skip && skip[0] == '0'));
+}
+
+void uncharted_slot_skip_log(uint64_t value, uint64_t i, uint64_t r13, uint64_t r14, uint64_t slot) {
+  static unsigned events = 0;
+  events++;
+  if (events > 20 && (events % 1000) != 0) return;
+  GuestContext *ctx = recomp_get_current_ctx();
+  uint32_t n = 0, big = 0, slot_a = 0;
+  if (ctx) {
+    if (r13 + 0x5524 <= ctx->mem_size) {
+      memcpy(&n, ctx->mem_base + r13 + 0x10, 4);
+      memcpy(&big, ctx->mem_base + r13 + 0x5520, 4);
+    }
+    const uint64_t a = r13 + r14 + 0x55d4;
+    if (a + 4 <= ctx->mem_size) memcpy(&slot_a, ctx->mem_base + a, 4);
+  }
+  const uint32_t vb = (uint32_t)value;
+  float fb, fa;
+  memcpy(&fb, &vb, 4);
+  memcpy(&fa, &slot_a, 4);
+  fprintf(stderr,
+          "[uncharted-skip] event=%u thread=%llu i=%llu slot_b=0x%08x (%g) limit=0x%x N=[R13+0x10]=%u "
+          "R13=0x%llx R14=0x%llx slot=0x%llx slot_a=0x%08x (%g) [R13+0x5520]=0x%08x\n",
+          events, (unsigned long long)(ctx ? ctx->thread_id : 0), (unsigned long long)i, vb, fb,
+          uncharted_slot_skip_limit, n, (unsigned long long)r13, (unsigned long long)r14,
+          (unsigned long long)slot, slot_a, fa, big);
+}
+'''
+
+SLOT_SKIP_ASM = [
+    "    // uncharted-slot skip check (sentinel path, no bounds check upstream; default limit 0x1000)\n",
+    "    adrp x7, _uncharted_slot_skip_limit@PAGE\n",
+    "    ldr w7, [x7, _uncharted_slot_skip_limit@PAGEOFF]\n",
+    "    cmp w19, w7\n",
+    "    b.lo L_uncharted_slot_skip_ok\n",
+]
+
+
+def patch_slot_skip_bad(root: Path) -> None:
+    """Bounds the unguarded slot_b reload of fn_0xa93740 (U2), default ON. See SLOT_SKIP_HELPER.
+
+    Three edits, each idempotent: the C helper in ps4_syscalls.c, the startup call in recomp_init_runtime,
+    and the compare-and-branch in code_148.s before the IMUL (code_148.opt.s is regenerated by ninja).
+    """
+    syscalls = root / "runtime/kernel/syscalls/ps4_syscalls.c"
+    source = syscalls.read_text(encoding="utf-8")
+    if "void uncharted_slot_skip_configure(void) {" not in source:
+        syscalls.write_text(source + SLOT_SKIP_HELPER, encoding="utf-8")
+    runtime = root / "runtime/core/recomp_runtime.c"
+    text = runtime.read_text(encoding="utf-8")
+    if "uncharted_slot_skip_configure();" not in text:
+        anchor = "  uncharted_slot_configure();\n"
+        if text.count(anchor) != 1:
+            raise SystemExit(f"uncharted_slot_configure call is not unique in {runtime}")
+        text = text.replace(anchor, anchor + "  { void uncharted_slot_skip_configure(void); uncharted_slot_skip_configure(); }\n")
+        runtime.write_text(text, encoding="utf-8")
+    path_s = [p for p in _guest_source_files(root) if f"// 0x{SLOT_TRACE_IMUL_PC:x}:" in p.read_text(encoding="utf-8")]
+    if len(path_s) != 1:
+        raise SystemExit(f"IMUL site 0x{SLOT_TRACE_IMUL_PC:x} not found once in the translated code")
+    path = path_s[0]
+    text = path.read_text(encoding="utf-8")
+    if "uncharted-slot skip check" in text:
+        return
+    lines = text.splitlines(keepends=True)
+    hits = _comment_lines(lines, SLOT_TRACE_IMUL_PC)
+    if len(hits) != 1:
+        raise SystemExit(f"IMUL site is not unique in {path}")
+    call = _arm64_preserving_trace_call("uncharted_slot_skip_log", ["x19", "x15", "x13", "x14", "x16"])
+    block = SLOT_SKIP_ASM + call.splitlines(keepends=True) + [
+        "    b L_fn_0xa93740_loc_0xa93ed0\n",
+        "L_uncharted_slot_skip_ok:\n",
+    ]
+    lines[hits[0]:hits[0]] = block
+    path.write_text("".join(lines), encoding="utf-8")
+    print(f"slot skip check inserted before 0x{SLOT_TRACE_IMUL_PC:x} ({path.name})")
+
+
+SKIP_ELEMENT_DUMP_HELPER = r'''/* uncharted-skip element dump (with UNCHARTED_SLOT_SKIP_BAD, on each logged skip): the 0x400-byte element array at
+ * R13+0x55d0 as 32-byte rows (words and floats), the fill source pointer [R13+0x55b0], and the first 0x40 source bytes. */
+static void uncharted_skip_element_dump(uint64_t r13, uint64_t i) {
+  GuestContext *ctx = recomp_get_current_ctx();
+  if (!ctx || r13 + 0x55d0 + 0x400 > ctx->mem_size) return;
+  uint64_t src = 0;
+  memcpy(&src, ctx->mem_base + r13 + 0x55b0, 8);
+  fprintf(stderr, "[uncharted-skip] element array R13+0x55d0 (i=%llu) [R13+0x55b0]=0x%llx\n", (unsigned long long)i,
+          (unsigned long long)src);
+  for (uint64_t row = 0; row < 0x400; row += 32) {
+    uint32_t w[8];
+    float f[8];
+    memcpy(w, ctx->mem_base + r13 + 0x55d0 + row, sizeof(w));
+    memcpy(f, w, sizeof(f));
+    fprintf(stderr, "[uncharted-skip]  elem+0x%03llx:", (unsigned long long)row);
+    for (int k = 0; k < 8; k++) fprintf(stderr, " %08x", w[k]);
+    fprintf(stderr, " |");
+    for (int k = 0; k < 8; k++) fprintf(stderr, " %g", f[k]);
+    fprintf(stderr, "\n");
+  }
+  if (src && src + 0x40 <= ctx->mem_size) {
+    uint32_t s[16];
+    memcpy(s, ctx->mem_base + src, sizeof(s));
+    fprintf(stderr, "[uncharted-skip] source 0x%llx:", (unsigned long long)src);
+    for (int k = 0; k < 16; k++) fprintf(stderr, " %08x", s[k]);
+    fprintf(stderr, "\n");
+  } else {
+    fprintf(stderr, "[uncharted-skip] source 0x%llx: outside guest memory\n", (unsigned long long)src);
+  }
+}
+
+'''
+
+
+def patch_skip_element_dump(root: Path) -> None:
+    """Dump the element array and fill source at each logged skip event (see SKIP_ELEMENT_DUMP_HELPER)."""
+    syscalls = root / "runtime/kernel/syscalls/ps4_syscalls.c"
+    text = syscalls.read_text(encoding="utf-8")
+    if "uncharted_skip_element_dump" in text:
+        return
+    anchor = "void uncharted_slot_skip_log(uint64_t value, uint64_t i, uint64_t r13, uint64_t r14, uint64_t slot) {\n"
+    call_anchor = "  uint32_t n = 0, big = 0, slot_a = 0;\n"
+    if text.count(anchor) != 1 or text.count(call_anchor) != 1:
+        raise SystemExit(f"skip log anchors are not unique in {syscalls}")
+    text = text.replace(anchor, SKIP_ELEMENT_DUMP_HELPER + anchor)
+    text = text.replace(call_anchor, call_anchor + "  uncharted_skip_element_dump(r13, i);\n")
+    syscalls.write_text(text, encoding="utf-8")
+    print(f"skip element dump inserted ({syscalls.name})")
+
+
+WRITE_TRAP_HELPER = r'''#include <pthread.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+/* UNCHARTED_WRITE_TRAP=1 (opt-in, zero cost off): after the first skip event the page(s) holding the element
+ * E (0x40 bytes, guest R13+R14+0x55d0) are made read-only. A store faults into uncharted_write_trap_handle,
+ * which logs the writer (host PC, symbol, instruction word, decoded store and value) and makes the page writable;
+ * a helper thread re-protects it ~100 us later. Only these pages are trapped. Capped at 200 lines. */
+static int uncharted_wt_enabled = -1;
+static int uncharted_wt_armed = 0;
+static uintptr_t uncharted_wt_lo = 0, uncharted_wt_hi = 0, uncharted_wt_elem = 0;
+static volatile int uncharted_wt_pending = 0;
+static volatile int uncharted_wt_lines = 0;
+
+static void *uncharted_wt_rearm_thread(void *arg) {
+  (void)arg;
+  for (;;) {
+    usleep(100);
+    if (uncharted_wt_pending) {
+      uncharted_wt_pending = 0;
+      mprotect((void *)uncharted_wt_lo, uncharted_wt_hi - uncharted_wt_lo, PROT_READ);
+    }
+  }
+  return NULL;
+}
+
+void uncharted_write_trap_arm(uint64_t guest_elem) {
+  if (uncharted_wt_enabled < 0) {
+    const char *value = getenv("UNCHARTED_WRITE_TRAP");
+    uncharted_wt_enabled = value && value[0] == '1';
+  }
+  GuestContext *ctx = g_current_ctx;
+  if (!uncharted_wt_enabled || uncharted_wt_armed || !ctx || !ctx->mem_base) return;
+  const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  const uintptr_t elem = (uintptr_t)(ctx->mem_base + guest_elem);
+  uncharted_wt_lo = elem & ~(page - 1);
+  uncharted_wt_hi = (elem + 0x40 + page - 1) & ~(page - 1);
+  uncharted_wt_elem = elem;
+  if (mprotect((void *)uncharted_wt_lo, uncharted_wt_hi - uncharted_wt_lo, PROT_READ) != 0) {
+    fprintf(stderr, "[uncharted-wt] mprotect failed for elem guest=0x%llx\n", (unsigned long long)guest_elem);
+    return;
+  }
+  uncharted_wt_armed = 1;
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, uncharted_wt_rearm_thread, NULL) == 0) pthread_detach(thread);
+  fprintf(stderr, "[uncharted-wt] armed element guest=0x%llx host=%p pages=0x%llx..0x%llx\n",
+          (unsigned long long)guest_elem, (void *)elem, (unsigned long long)uncharted_wt_lo,
+          (unsigned long long)uncharted_wt_hi);
+}
+
+static int uncharted_write_trap_handle(void *addr, void *ucontext) {
+  const uintptr_t a = (uintptr_t)addr;
+  if (!uncharted_wt_armed || a < uncharted_wt_lo || a >= uncharted_wt_hi || !ucontext) return 0;
+  mprotect((void *)uncharted_wt_lo, uncharted_wt_hi - uncharted_wt_lo, PROT_READ | PROT_WRITE);
+  uncharted_wt_pending = 1;
+  if (a < uncharted_wt_elem || a >= uncharted_wt_elem + 0x40 || uncharted_wt_lines >= 200) return 1;
+  uncharted_wt_lines++;
+  ucontext_t *uc = (ucontext_t *)ucontext;
+  const uint64_t pc = uc->uc_mcontext->__ss.__pc;
+  const uint32_t insn = *(const uint32_t *)(uintptr_t)pc;
+  const unsigned rt = insn & 31;
+  Dl_info di;
+  const int named = dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const long long ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+  GuestContext *ctx = g_current_ctx;
+  fprintf(stderr, "[uncharted-wt] mono_ms=%lld thread=%llu pc=0x%llx sym=%s+0x%llx store_elem_off=+0x%llx insn=0x%08x",
+          ms, (unsigned long long)(ctx ? ctx->thread_id : 0), (unsigned long long)pc,
+          named ? di.dli_sname : "?", (unsigned long long)(named ? pc - (uint64_t)(uintptr_t)di.dli_saddr : 0),
+          (unsigned long long)(a - uncharted_wt_elem), insn);
+  if ((insn & 0xBFC00000u) == 0xB9000000u) {  /* STR Wt/Xt, [Xn, #imm] */
+    const uint64_t v = uc->uc_mcontext->__ss.__x[rt];
+    fprintf(stderr, " kind=str%s value=0x%llx\n", (insn >> 30) == 3 ? "64" : "32", (unsigned long long)v);
+  } else if ((insn & 0x3FC00000u) == 0x3D800000u) {  /* STR Qt, [Xn, #imm] (16 bytes) */
+    const __uint128_t q = uc->uc_mcontext->__ns.__v[rt];
+    float f[4];
+    memcpy(f, &q, sizeof(f));
+    fprintf(stderr, " kind=str_q128 value=%g %g %g %g (bits %08x %08x %08x %08x)\n", f[0], f[1], f[2], f[3],
+            (uint32_t)q, (uint32_t)(q >> 32), (uint32_t)(q >> 64), (uint32_t)(q >> 96));
+  } else if ((insn & 0xFFE0FC00u) == 0xC89FFC00u || (insn & 0xFFE0FC00u) == 0x889FFC00u) {  /* STLR */
+    fprintf(stderr, " kind=stlr value=0x%llx\n", (unsigned long long)uc->uc_mcontext->__ss.__x[rt]);
+  } else if ((insn & 0x3A400000u) == 0x28000000u) {  /* STP/LDP family, store form */
+    const unsigned rt2 = (insn >> 10) & 31;
+    fprintf(stderr, " kind=stp x%u=0x%llx x%u=0x%llx\n", rt, (unsigned long long)uc->uc_mcontext->__ss.__x[rt], rt2,
+            (unsigned long long)uc->uc_mcontext->__ss.__x[rt2]);
+  } else {
+    fprintf(stderr, " kind=other\n");
+  }
+  return 1;
+}
+
+'''
+
+WRITE_TRAP_CALL = '''  if (uncharted_write_trap_handle(si ? si->si_addr : NULL, ucontext)) return;
+'''
+
+
+def patch_write_trap(root: Path) -> None:
+    """UNCHARTED_WRITE_TRAP=1 (opt-in): trap writes to the skip element after the first skip event (see WRITE_TRAP_HELPER)."""
+    runtime = root / "runtime/core/recomp_runtime.c"
+    text = runtime.read_text(encoding="utf-8")
+    if "uncharted_write_trap_handle(" not in text:
+        handler = "static void crash_handler(int sig, siginfo_t *si, void *ucontext) {\n"
+        if text.count(handler) != 1:
+            raise SystemExit(f"crash_handler anchor is not unique in {runtime}")
+        text = text.replace(handler, WRITE_TRAP_HELPER + handler + WRITE_TRAP_CALL)
+        runtime.write_text(text, encoding="utf-8")
+        print(f"write trap handler inserted ({runtime.name})")
+    syscalls = root / "runtime/kernel/syscalls/ps4_syscalls.c"
+    stext = syscalls.read_text(encoding="utf-8")
+    anchor = "  uncharted_skip_element_dump(r13, i);\n"
+    if "uncharted_write_trap_arm" not in stext:
+        if stext.count(anchor) != 1:
+            raise SystemExit(f"skip dump call anchor is not unique in {syscalls}")
+        stext = stext.replace(anchor, anchor + "  if (events == 1) {\n    void uncharted_write_trap_arm(uint64_t);\n"
+                                      "    uncharted_write_trap_arm(r13 + r14 + 0x55d0);\n  }\n")
+        syscalls.write_text(stext, encoding="utf-8")
+        print(f"write trap arm inserted ({syscalls.name})")
+
+
+def patch_slot_trace_configure(root: Path) -> None:
+    """Call uncharted_slot_configure from recomp_init_runtime (the C constructor never runs in this binary).
+
+    The slot switches (UNCHARTED_TRACE_SLOT, UNCHARTED_SLOT_REUSE_GUARDED) are read here, once, at startup.
+    Without this call the guard flag stays 0 and every slot hook is skipped.
+    """
+    path = root / "runtime/core/recomp_runtime.c"
+    text = path.read_text(encoding="utf-8")
+    if "uncharted_slot_configure();" in text:
+        return
+    init = "GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,\n"
+    anchor = "  tso_crossing_start_report();\n"
+    if text.count(init) != 1 or text.count(anchor) != 1:
+        raise SystemExit(f"recomp_init_runtime or its tso_crossing_start_report anchor is not unique in {path}")
+    text = text.replace(init, "void uncharted_slot_configure(void);\n\n" + init)
+    text = text.replace(anchor, anchor + "  uncharted_slot_configure();\n")
+    path.write_text(text, encoding="utf-8")
+    print(f"slot trace configure call inserted ({path.name})")
+
+
+READ_DEST_HELPER = r'''/* UNCHARTED_TRACE_READ_DEST=1 (opt-in, zero cost off): log every guest read of >= 64 KiB with fd, offset,
+ * length and destination guest address, CLOCK_MONOTONIC ms (same clock as the flip-rate lines). fd->path: see the
+ * "[ps4-sys] open" lines (fd numbers are reused; correlate by the open order). At most 4000 lines. */
+static int uncharted_read_dest_on = -1;
+static void uncharted_read_dest_log(int fd, int positioned, off_t offset, ssize_t ret, uint64_t guest_addr) {
+  static unsigned lines = 0;
+  if (uncharted_read_dest_on < 0) {
+    const char *value = getenv("UNCHARTED_TRACE_READ_DEST");
+    uncharted_read_dest_on = value && value[0] == '1';
+  }
+  if (!uncharted_read_dest_on || ret < 65536 || lines >= 4000) return;
+  lines++;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  fprintf(stderr, "[uncharted-readdest] mono_ms=%lld fd=%d %s offset=%lld len=%lld dest=0x%llx\n",
+          (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000, fd, positioned ? "pread" : "read",
+          (long long)offset, (long long)ret, (unsigned long long)guest_addr);
+}
+
+'''
+def patch_read_dest_trace(root: Path) -> None:
+    """UNCHARTED_TRACE_READ_DEST=1 (opt-in): log guest reads >= 64 KiB (see READ_DEST_HELPER)."""
+    path = root / "runtime/kernel/syscalls/ps4_syscalls.c"
+    text = path.read_text(encoding="utf-8")
+    if "uncharted_read_dest_log(" in text:
+        return
+    helper_anchor = "static ssize_t uncharted_read_guest_buffer(GuestContext *ctx, int fd,\n"
+    call_anchor = "  if (ret > 0) {\n    uncharted_io_account(fd, ret);\n"
+    assert text.count(helper_anchor) == 1, "read helper anchor"
+    assert text.count(call_anchor) == 2, "io account anchor"  # read helper, then iov helper
+    text = text.replace(helper_anchor, READ_DEST_HELPER + helper_anchor)
+    text = text.replace(call_anchor, call_anchor + "    uncharted_read_dest_log(fd, positioned, offset, ret, guest_addr);\n", 1)
+    path.write_text(text, encoding="utf-8")
+    print(f"read dest trace inserted ({path.name})")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", choices=("u1", "u2", "u3"), default="u1",
@@ -2479,10 +3477,22 @@ def main() -> None:
     patch_vfs_casefold(args.root)
     patch_direct_mem_validation(args.root)
     patch_direct_mem_legacy_switch(args.root)
+    patch_protect_trace_adapter(args.root)
+    patch_protect_trace_mprotect(args.root)
+    patch_protect_inward(args.root)
     patch_audio_ajm_batches(args.root)
     patch_fiber_guest_ranges(args.root)
     patch_assert_trap_log(args.root)
     patch_frame_begin_wait_30s(args.root)
+    patch_trace_io_counter(args.root)
+    if args.game == "u2":
+        patch_slot_trace_hooks(args.root)
+        patch_slot_trace_configure(args.root)
+        patch_crash_dump(args.root)
+        patch_uncharted_watch(args.root)
+        patch_slot_skip_bad(args.root)
+        patch_skip_element_dump(args.root)
+        patch_read_dest_trace(args.root)
     patch_direct_mem_exact_release(args.root)
     patch_evf_handle_under_table_lock(args.root)
     patch_aio_id_skip_inflight(args.root)

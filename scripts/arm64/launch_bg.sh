@@ -16,6 +16,8 @@ export PS4_OUTPUT_WIDTH=2560 PS4_OUTPUT_HEIGHT=1440
 export GOW3_OUTPUT_RES=2560x1440 GOW3_INTERNAL_WIDTH=2560 GOW3_INTERNAL_HEIGHT=1440
 export GOW3_DUMP_DIR="$P/dump" GOW3_FRAME_DUMP_TRIGGER="$P/triggers/display" GOW3_FRAME_DUMP_MAX=400
 export PS4_PAD_CTL="$P/pad.ctl" PS4_SAVEDATA_DIALOG_AUTO=0
+# Test runs are silent by default; pass PS4_AUDIO_MUTE=0 to hear the game.
+export PS4_AUDIO_MUTE=1
 for kv in "$@"; do
   [[ "$kv" == *=* && "${kv%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "bad VAR=value: $kv" >&2; exit 2; }
   export "$kv"
