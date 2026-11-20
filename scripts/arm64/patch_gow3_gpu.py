@@ -6268,6 +6268,284 @@ def patch_sampler_null_border_table(root: Path) -> None:
 
 
 
+# ---- U2 batch (ported from the PC port): D1 whole-range scalar copy invalidation, F small
+# written buffer read-back, G tiny (aim autofocus) read-back, H resolution independent focus centre.
+# Each has an env switch that defaults on; =0 turns it off. Patch functions are idempotent.
+
+UC_D1_OLD = "    rasterizer.GetTextureCache().InvalidateMemoryFromGPU(dst.base_address, size);\n    static std::atomic<u32> total{0}, from_gpu{0};\n"
+UC_D1_NEW = r'''    // UNCHARTED_SCALAR_COPY_WHOLE_RANGE (default on; =0 off): every image overlapping the copied
+    // range is invalidated, not only the one starting at the destination (PC: #38).
+    {
+        static const bool whole_range = [] {
+            const char* env = std::getenv("UNCHARTED_SCALAR_COPY_WHOLE_RANGE");
+            return !(env && env[0] == '0');
+        }();
+        rasterizer.GetTextureCache().InvalidateMemoryFromGPU(dst.base_address, size, whole_range);
+    }
+    static std::atomic<u32> total{0}, from_gpu{0};
+'''
+
+
+def patch_scalar_copy_whole_range(root: Path) -> None:
+    """UNCHARTED_SCALAR_COPY_WHOLE_RANGE (default on): the scalar copy HLE invalidates the images
+    overlapping its destination range (PC vk_shader_hle.cpp passes whole_range = true)."""
+    path = root / "shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "UNCHARTED_SCALAR_COPY_WHOLE_RANGE" in text:
+        return
+    text = _uc_once(text, UC_D1_OLD, UC_D1_NEW, "scalar copy InvalidateMemoryFromGPU call")
+    path.write_text(text, encoding="utf-8")
+    print("scalar copy whole-range invalidation applied")
+
+
+UC_F_HEADER_DECL_OLD = "    void ProcessDownloadImages();\n"
+UC_F_HEADER_DECL_NEW = UC_F_HEADER_DECL_OLD + r'''    /// UNCHARTED_READBACK_SMALL_BUFFERS (default on; =0 off): notes the small (<= 64 bytes) buffers
+    /// a shader writes; the next end-of-pipe event copies them to guest memory (synchronous).
+    void NoteSmallWrittenBuffers(const Shader::Info& stage);
+    void ReadBackSmallWrittenBuffers();
+'''
+UC_F_HEADER_MEMBER_OLD = "    VideoCore::BufferCache buffer_cache;\n"
+UC_F_HEADER_MEMBER_NEW = UC_F_HEADER_MEMBER_OLD + r'''    // UNCHARTED_READBACK_SMALL_BUFFERS: (address, size) of small GPU-written buffers since the last EOP.
+    std::mutex uncharted_small_written_mutex;
+    std::vector<std::pair<VAddr, u32>> uncharted_small_written;
+'''
+UC_F_CPP_FNS = r'''// UNCHARTED_READBACK_SMALL_BUFFERS (default on; =0 off, PC: BB_READBACK_SMALL_BUFFERS): small
+// buffers that compute shaders write are copied back to guest memory at the next end-of-pipe
+// event, so the game reads its results on the CPU (brightness flicker, untextured weapons).
+void Rasterizer::NoteSmallWrittenBuffers(const Shader::Info& stage) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_READBACK_SMALL_BUFFERS");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled) {
+        return;
+    }
+    for (const auto& desc : stage.buffers) {
+        if (desc.IsSpecial() || !desc.is_written) {
+            continue;
+        }
+        const auto sharp = desc.GetSharp(stage);
+        const u32 size = sharp.GetSize();
+        if (!sharp.base_address || size == 0 || size > 64) {
+            continue;
+        }
+        std::scoped_lock lk{uncharted_small_written_mutex};
+        const std::pair<VAddr, u32> range{sharp.base_address, size};
+        if (uncharted_small_written.size() < 16 &&
+            std::ranges::find(uncharted_small_written, range) == uncharted_small_written.end()) {
+            uncharted_small_written.push_back(range);
+        }
+    }
+}
+
+void Rasterizer::ReadBackSmallWrittenBuffers() {
+    std::vector<std::pair<VAddr, u32>> ranges;
+    {
+        std::scoped_lock lk{uncharted_small_written_mutex};
+        if (uncharted_small_written.empty()) {
+            return;
+        }
+        ranges.swap(uncharted_small_written);
+    }
+    for (const auto& [address, size] : ranges) {
+        if (buffer_cache.IsRegionGpuModified(address, size)) {
+            buffer_cache.ReadMemory(address, size, false, true);
+        }
+    }
+}
+
+'''
+UC_F_CPP_ANCHOR = "void Rasterizer::ProcessDownloadImages() {\n"
+UC_F_DISPATCH_OLD = "    if (!BindResources(pipeline)) {\n        return;\n    }\n\n    if (needs_barrier) {\n        runtime.FlushBarriers();\n"
+UC_F_DISPATCH_NEW = "    if (!BindResources(pipeline)) {\n        return;\n    }\n    NoteSmallWrittenBuffers(cs);\n\n    if (needs_barrier) {\n        runtime.FlushBarriers();\n"
+UC_F_EOP_OLD = "void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {\n    const auto eop = *reinterpret_cast<const PM4CmdEventWriteEop*>(data);\n    rasterizer.ProcessDownloadImages();\n"
+UC_F_EOP_NEW = UC_F_EOP_OLD + "    // UNCHARTED_READBACK_SMALL_BUFFERS: small GPU results since the last event go to guest memory.\n    rasterizer.ReadBackSmallWrittenBuffers();\n"
+
+
+def patch_small_written_readback(root: Path) -> None:
+    """UNCHARTED_READBACK_SMALL_BUFFERS (default on): small GPU-written storage buffers of dispatches
+    are noted and copied to guest memory at the end-of-pipe event (synchronous variant)."""
+    rast_dir = root / "shadps4/video_core/renderer_vulkan"
+    header = rast_dir / "vk_rasterizer.h"
+    text = header.read_text(encoding="utf-8")
+    if "NoteSmallWrittenBuffers" not in text:
+        text = _uc_once(text, UC_F_HEADER_DECL_OLD, UC_F_HEADER_DECL_NEW, "vk_rasterizer.h ProcessDownloadImages")
+        text = _uc_once(text, UC_F_HEADER_MEMBER_OLD, UC_F_HEADER_MEMBER_NEW, "vk_rasterizer.h buffer_cache member")
+        header.write_text(text, encoding="utf-8")
+    path = rast_dir / "vk_rasterizer.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "NoteSmallWrittenBuffers(cs);" not in text:
+        text = _uc_once(text, UC_F_CPP_ANCHOR, UC_F_CPP_FNS + UC_F_CPP_ANCHOR, "vk_rasterizer.cpp ProcessDownloadImages")
+        text = _uc_once(text, UC_F_DISPATCH_OLD, UC_F_DISPATCH_NEW, "vk_rasterizer.cpp DispatchRecord BindResources")
+        path.write_text(text, encoding="utf-8")
+    liverpool = root / "shadps4/video_core/amdgpu/liverpool.cpp"
+    text = liverpool.read_text(encoding="utf-8")
+    if "ReadBackSmallWrittenBuffers();" not in text:
+        text = _uc_once(text, UC_F_EOP_OLD, UC_F_EOP_NEW, "liverpool.cpp RunEventWriteEop")
+        liverpool.write_text(text, encoding="utf-8")
+    print("small written buffer read-back applied")
+
+
+UC_G_HELPER = r'''// UNCHARTED_TINY_READBACK (default on; =0 off, PC: BB_TINY_READBACK): U2's aiming autofocus renders
+// the depth under the crosshair into a 1x1 R32F image that the CPU reads. Images of at most 4x4
+// pixels that the GPU writes are copied back after each use, without waiting for the GPU.
+static bool UnchartedTinyReadback(const Image& image) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_TINY_READBACK");
+        return !(env && env[0] == '0');
+    }();
+    const auto& size = image.info.size;
+    return enabled && image.info.guest_address != 0 && size.depth == 1 &&
+           size.width * size.height <= 16 &&
+           (!image.info.props.is_tiled || (size.width == 1 && size.height == 1));
+}
+
+'''
+UC_G_FIND_TEXTURE_ANCHOR = "ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, ViewMemo* memo,\n"
+UC_G_FT_OLD = ("            image.info.guest_address != 0) {\n"
+               "            std::unique_lock lk{download_images_mutex};\n"
+               "            download_images.emplace(image_id);\n"
+               "        }\n"
+               "    }\n"
+               "    if (refresh) {\n")
+UC_G_FT_NEW = ("            image.info.guest_address != 0) {\n"
+               "            std::unique_lock lk{download_images_mutex};\n"
+               "            download_images.emplace(image_id);\n"
+               "        } else if (UnchartedTinyReadback(image)) {\n"
+               "            std::unique_lock lk{download_images_mutex};\n"
+               "            download_images.emplace(image_id);\n"
+               "        }\n"
+               "    }\n"
+               "    if (refresh) {\n")
+UC_G_RT_OLD = ("    if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {\n"
+               "        std::unique_lock lk{download_images_mutex};\n"
+               "        download_images.emplace(image_id);\n"
+               "    }\n"
+               "    image.usage.render_target = 1u;\n")
+UC_G_RT_NEW = ("    if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {\n"
+               "        std::unique_lock lk{download_images_mutex};\n"
+               "        download_images.emplace(image_id);\n"
+               "    } else if (UnchartedTinyReadback(image)) {\n"
+               "        std::unique_lock lk{download_images_mutex};\n"
+               "        download_images.emplace(image_id);\n"
+               "    }\n"
+               "    image.usage.render_target = 1u;\n")
+
+
+def patch_tiny_readback(root: Path) -> None:
+    """UNCHARTED_TINY_READBACK (default on): tiny storage images and render targets join the
+    download queue that ProcessDownloadImages copies at the end-of-pipe event."""
+    path = root / "shadps4/video_core/texture_cache/texture_cache.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "UnchartedTinyReadback" in text:
+        return
+    text = _uc_once(text, UC_G_FIND_TEXTURE_ANCHOR, UC_G_HELPER + UC_G_FIND_TEXTURE_ANCHOR, "FindTexture anchor")
+    text = _uc_once(text, UC_G_FT_OLD, UC_G_FT_NEW, "FindTexture storage readback")
+    text = _uc_once(text, UC_G_RT_OLD, UC_G_RT_NEW, "FindRenderTarget readback")
+    path.write_text(text, encoding="utf-8")
+    print("tiny readback applied")
+
+
+UC_H_HEADER = r'''// SPDX-License-Identifier: GPL-2.0-or-later
+// uncharted-arm (ported from the PC port's bbport_focus_fix.h): resolution independent aiming
+// autofocus centre, shared by the shader recompiler and the shader cache.
+#pragma once
+
+#include <cstdlib>
+
+namespace UnchartedFocusFix {
+
+/// Uncharted 2 and 3's aiming autofocus (pixel shader 9f801363) samples the scene depth around
+/// constants[0..1], the screen centre in 0..1, with constants[6..7] = 1 / render size. The game
+/// computes the centre as 960 and 540 times those, so at 2560x1440 it measured wrong and blurred
+/// everything behind Drake while aiming. The translated shader takes the centre as
+/// constants[0] / (constants[6] * 1920) and constants[1] / (constants[7] * 1080): unchanged at
+/// 1920x1080, 0.5 at any other size. BB_FOCUS_FIX=0: off.
+inline bool FocusCentreShader(unsigned long long hash) {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_FOCUS_FIX");
+        return !(env && env[0] == '0');
+    }();
+    return on && static_cast<unsigned>(hash) == 0x9f801363u;
+}
+
+} // namespace UnchartedFocusFix
+'''
+UC_H_HEADER_PATH = "shim/uncharted_focus_fix.h"
+UC_H_TRANSLATE_INC_OLD = '#include "shader_recompiler/frontend/translate/translate.h"\n'
+UC_H_TRANSLATE_INC_NEW = UC_H_TRANSLATE_INC_OLD + '#include "uncharted_focus_fix.h"\n'
+UC_H_SMRD_OLD = "        ir.SetScalarReg(dst_reg + i, ir.ReadConstBuffer(vsharp, index, buffer_info));\n"
+UC_H_SMRD_NEW = r'''        IR::U32 value = ir.ReadConstBuffer(vsharp, index, buffer_info);
+        // UNCHARTED focus centre (BB_FOCUS_FIX, default on): the autofocus's screen centre for the
+        // render size (uncharted_focus_fix.h).
+        if (smrd.imm && smrd.offset + i < 2 && UnchartedFocusFix::FocusCentreShader(info.pgm_hash)) {
+            const u32 axis = smrd.offset + i;
+            const IR::F32 inverse_size = ir.BitCast<IR::F32>(
+                ir.ReadConstBuffer(vsharp, ir.Imm32(6 + axis), buffer_info));
+            const IR::F32 centre = ir.FPDiv(
+                ir.BitCast<IR::F32>(value),
+                ir.FPMul(inverse_size, ir.Imm32(axis == 0 ? 1920.0f : 1080.0f)));
+            value = ir.BitCast<IR::U32>(centre);
+        }
+        ir.SetScalarReg(dst_reg + i, value);
+'''
+UC_H_SER_INC_OLD = '#include "shader_recompiler/ir/passes/ir_passes.h"\n'
+UC_H_SER_INC_NEW = UC_H_SER_INC_OLD + '#include "uncharted_focus_fix.h"\n'
+UC_H_NAME_OLD = '    return fmt::format("{:#018x}_{}{}", pgm_hash, perm_idx, clamp);\n'
+UC_H_NAME_NEW = r'''    // BB_FOCUS_FIX (default on): the focus shader is translated differently, so it gets its own name.
+    const char* focus = UnchartedFocusFix::FocusCentreShader(pgm_hash) ? "_fc1" : "";
+    return fmt::format("{:#018x}_{}{}{}", pgm_hash, perm_idx, clamp, focus);
+'''
+
+
+def patch_focus_centre(root: Path) -> None:
+    """BB_FOCUS_FIX (default on): resolution independent autofocus centre in shader 9f801363.
+    The translation is in the SMRD path; the shader binary gets the _fc1 cache name."""
+    header = root / "shim" / "uncharted_focus_fix.h"
+    if not header.exists() or header.read_text(encoding="utf-8") != UC_H_HEADER:
+        header.write_text(UC_H_HEADER, encoding="utf-8")
+    scalar = root / "shadps4/shader_recompiler/frontend/translate/scalar_memory.cpp"
+    text = scalar.read_text(encoding="utf-8")
+    if "UnchartedFocusFix" not in text:
+        text = _uc_once(text, UC_H_TRANSLATE_INC_OLD, UC_H_TRANSLATE_INC_NEW, "scalar_memory.cpp include")
+        text = _uc_once(text, UC_H_SMRD_OLD, UC_H_SMRD_NEW, "scalar_memory.cpp S_LOAD_DWORD")
+        scalar.write_text(text, encoding="utf-8")
+    serialization = root / "shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp"
+    text = serialization.read_text(encoding="utf-8")
+    if "UnchartedShaderBinaryName" not in text:
+        raise SystemExit("patch_focus_centre needs patch_effect_loop_clamp (UnchartedShaderBinaryName) first")
+    if "UnchartedFocusFix::FocusCentreShader(pgm_hash)" not in text:
+        text = _uc_once(text, UC_H_SER_INC_OLD, UC_H_SER_INC_NEW, "serialization include")
+        text = _uc_once(text, UC_H_NAME_OLD, UC_H_NAME_NEW, "UnchartedShaderBinaryName return")
+        serialization.write_text(text, encoding="utf-8")
+    print("focus centre applied")
+
+
+def patch_shader_hle_default_return(root: Path) -> None:
+    """ExecuteShaderHLE's switch lost its `default:` label when the scalar copy cases were added
+    (a dead `return false;` followed the last case and the function fell off its end for any
+    other shader: undefined behaviour in a non-void function). Restore `default: return false;`."""
+    path = root / "shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp"
+    text = path.read_text(encoding="utf-8")
+    good = "    default:\n        return false;\n    }\n}\n"
+    bad = (
+        "        return ExecuteScalarCopyHLE(info, cs_program, rasterizer, 64);\n"
+        "        return false;\n    }\n}\n"
+    )
+    if "return ExecuteScalarCopyHLE(info, cs_program, rasterizer, 64);\n" + good in text:
+        return
+    if text.count(bad) != 1:
+        raise SystemExit(f"{path}: ExecuteShaderHLE tail anchor missing or not unique")
+    path.write_text(
+        text.replace(
+            bad,
+            "        return ExecuteScalarCopyHLE(info, cs_program, rasterizer, 64);\n" + good,
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="isolated GoW3 GPU source copy")
@@ -6753,6 +7031,11 @@ def main() -> None:
     patch_texture_whole_range_invalidation(args.root)
     patch_pending_note_fix(args.root)
     patch_sampler_null_border_table(args.root)
+    patch_scalar_copy_whole_range(args.root)
+    patch_small_written_readback(args.root)
+    patch_tiny_readback(args.root)
+    patch_focus_centre(args.root)
+    patch_shader_hle_default_return(args.root)
 
 
 if __name__ == "__main__":

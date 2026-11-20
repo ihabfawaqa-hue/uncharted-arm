@@ -101,7 +101,16 @@ if marker not in text:
                                 "NATIVE_BODIES = {}\n\n" + anchor, 1)
     path.write_text(text, encoding="utf-8")
 PY
-: > "$BUILD_DIR/tools/tso_crossing_sites.txt"
+# Hot 16-byte-crossing sites measured for this game (scripts/arm64/data/tso_sites_${GAME}.txt, one
+# guest address per line, the rest after '#' is a comment) keep their inline check in the generated
+# code, so those accesses no longer fault (SIGBUS, ~2 us each). UNCHARTED_TSO_SITES=0 keeps the
+# old empty list.
+TSO_SITES_DATA="$REPO_ROOT/scripts/arm64/data/tso_sites_${GAME}.txt"
+if [[ "${UNCHARTED_TSO_SITES:-1}" != 0 && -f "$TSO_SITES_DATA" ]]; then
+  cp "$TSO_SITES_DATA" "$BUILD_DIR/tools/tso_crossing_sites.txt"
+else
+  : > "$BUILD_DIR/tools/tso_crossing_sites.txt"
+fi
 
 python3 "$REPO_ROOT/scripts/arm64/patch_generated_runtime.py" \
   --root "$BUILD_DIR" --game-dir "$GAME_DIR" --width 2560 --height 1440 --game "$GAME"
