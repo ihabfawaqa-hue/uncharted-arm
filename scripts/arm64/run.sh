@@ -81,6 +81,11 @@ prepare() {  # $1 = u1|u2|u3, $2 = build directory
   # The ARM64 build applies a local guard change so unresolved SRT reads may use
   # the renderer's existing BDA guest-memory path for this experimental target.
   export GOW3_DIRECT_MEMORY_ACCESS="${GOW3_DIRECT_MEMORY_ACCESS:-1}"
+  # Experimental runtime layers, off until proven (the game-mode block made a run never present a
+  # frame; the low-latency sync layer is unmeasured). Override with =1 to test.
+  export UNCHARTED_GAME_ACTIVITY="${UNCHARTED_GAME_ACTIVITY:-0}"
+  export UNCHARTED_GAME_QOS="${UNCHARTED_GAME_QOS:-0}"
+  export UNCHARTED_LOW_LATENCY_SYNC="${UNCHARTED_LOW_LATENCY_SYNC:-0}"
 
   # The Vulkan bridge used for this first ARM64 launch is installed by the GoW3 lab setup.
   if [[ -z "${VK_DRIVER_FILES:-}" ]]; then

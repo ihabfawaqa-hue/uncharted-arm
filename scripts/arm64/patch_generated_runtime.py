@@ -3439,6 +3439,329 @@ def patch_read_dest_trace(root: Path) -> None:
     print(f"read dest trace inserted ({path.name})")
 
 
+GAME_MODE_PAD_MARKER = "// --- uncharted game mode (BEGIN) ---"
+GAME_MODE_PAD_BLOCK = r'''
+// --- uncharted game mode (BEGIN) ---
+// Tells macOS this process is a real-time game. Switches (default ON, =0 disables):
+//   UNCHARTED_GAME_ACTIVITY=0  no NSProcessInfo activity (App Nap and idle system sleep off)
+//   UNCHARTED_GAME_QOS=0       no QoS or time-constraint change for the main and vblank threads
+// Diagnostic (opt-in, nothing runs unless set):
+//   UNCHARTED_THREAD_DUMP=<seconds>  every N seconds print each mach thread: name, QoS, policy,
+//                                    importance, CPU% over the interval, run state
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_act.h>
+#include <mach/thread_policy.h>
+#include <pthread/qos.h>
+
+static int uncharted_gm_on(const char *name) {
+  const char *v = getenv(name);
+  return !(v && v[0] == '0');
+}
+
+static id g_uncharted_activity; // ARC-strong: the activity lasts as long as the process
+
+static void uncharted_gm_activity(void) {
+  if (g_uncharted_activity || !uncharted_gm_on("UNCHARTED_GAME_ACTIVITY")) return;
+  g_uncharted_activity = [[NSProcessInfo processInfo]
+      beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                        reason:@"Uncharted 2 real-time game loop"];
+  fprintf(stderr, "[game-mode] activity begun: user-initiated (App Nap and idle sleep off), latency-critical\n");
+}
+
+static const char *uncharted_gm_qos_name(qos_class_t c) {
+  switch (c) {
+  case QOS_CLASS_USER_INTERACTIVE: return "user-interactive";
+  case QOS_CLASS_USER_INITIATED: return "user-initiated";
+  case QOS_CLASS_DEFAULT: return "default";
+  case QOS_CLASS_UTILITY: return "utility";
+  case QOS_CLASS_BACKGROUND: return "background";
+  default: return "unspecified";
+  }
+}
+
+// Time-constraint policy: the calling thread is guaranteed computation_ns of CPU per period_ns and
+// is not preempted inside that budget.
+static void uncharted_gm_time_constraint(uint64_t period_ns, uint64_t computation_ns) {
+  mach_timebase_info_data_t tb;
+  mach_timebase_info(&tb);
+  thread_time_constraint_policy_data_t policy;
+  policy.period = (uint32_t)(period_ns * tb.denom / tb.numer);
+  policy.computation = (uint32_t)(computation_ns * tb.denom / tb.numer);
+  policy.constraint = (uint32_t)(2 * computation_ns * tb.denom / tb.numer);
+  policy.preemptible = 0;
+  kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()),
+                                       THREAD_TIME_CONSTRAINT_POLICY,
+                                       (thread_policy_t)&policy,
+                                       THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+  fprintf(stderr, "[game-mode] time-constraint period=%.2f ms computation=%.2f ms: %s\n",
+          (double)period_ns / 1e6, (double)computation_ns / 1e6, kr == KERN_SUCCESS ? "set" : "FAILED");
+}
+
+void uncharted_game_mode_thread(const char *role) {
+  if (!uncharted_gm_on("UNCHARTED_GAME_QOS")) return;
+  if (strcmp(role, "main") == 0 && !uncharted_gm_on("PS4_GUEST_MAIN_QOS")) return;
+  qos_class_t before = QOS_CLASS_UNSPECIFIED;
+  int rel = 0;
+  pthread_get_qos_class_np(pthread_self(), &before, &rel);
+  int err = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  fprintf(stderr, "[game-mode] '%s': QoS %s -> user-interactive%s\n", role,
+          uncharted_gm_qos_name(before), err ? " (failed)" : "");
+  if (strcmp(role, "vblank") == 0) uncharted_gm_time_constraint(16666667ull, 1000000ull);
+}
+
+#define UNCHARTED_GM_MAX_THREADS 512
+typedef struct { uint64_t tid; uint64_t cpu_us; } UnchartedGmPrev;
+
+static void uncharted_gm_dump(unsigned seconds, UnchartedGmPrev *prev, unsigned *nprev) {
+  thread_act_array_t list = NULL;
+  mach_msg_type_number_t count = 0;
+  if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return;
+  fprintf(stderr, "[gm-threads] %u mach threads, interval %us (first dump: cpu 0 by construction)\n",
+          count, seconds);
+  for (mach_msg_type_number_t i = 0; i < count; ++i) {
+    thread_act_t th = list[i];
+    thread_identifier_info_data_t id;
+    mach_msg_type_number_t n = THREAD_IDENTIFIER_INFO_COUNT;
+    thread_info(th, THREAD_IDENTIFIER_INFO, (thread_info_t)&id, &n);
+    thread_basic_info_data_t bi;
+    n = THREAD_BASIC_INFO_COUNT;
+    thread_info(th, THREAD_BASIC_INFO, (thread_info_t)&bi, &n);
+    thread_precedence_policy_data_t prec;
+    memset(&prec, 0, sizeof prec);
+    n = THREAD_PRECEDENCE_POLICY_COUNT;
+    thread_info(th, THREAD_PRECEDENCE_POLICY, (thread_info_t)&prec, &n);
+    pthread_t pt = pthread_from_mach_thread_np(th);
+    char name[128] = "";
+    qos_class_t qos = QOS_CLASS_UNSPECIFIED;
+    int rel = 0;
+    if (pt) {
+      pthread_getname_np(pt, name, sizeof name);
+      pthread_get_qos_class_np(pt, &qos, &rel);
+    }
+    uint64_t cpu_us = (uint64_t)(bi.user_time.seconds + bi.system_time.seconds) * 1000000ull +
+                      (uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds;
+    double pct = 0.0;
+    int found = -1;
+    for (unsigned k = 0; k < *nprev; ++k)
+      if (prev[k].tid == id.thread_id) { found = (int)k; break; }
+    if (found >= 0) {
+      pct = (double)(cpu_us - prev[found].cpu_us) / ((double)seconds * 1e6) * 100.0;
+      prev[found].cpu_us = cpu_us;
+    } else if (*nprev < UNCHARTED_GM_MAX_THREADS) {
+      prev[*nprev].tid = id.thread_id;
+      prev[*nprev].cpu_us = cpu_us;
+      ++*nprev;
+    }
+    fprintf(stderr,
+            "[gm-threads] tid=%llu cpu=%6.1f%% qos=%s rel=%d importance=%d policy=%d state=%d name='%s'\n",
+            (unsigned long long)id.thread_id, pct, uncharted_gm_qos_name(qos), rel,
+            prec.importance, bi.policy, bi.run_state, name);
+    mach_port_deallocate(mach_task_self(), th);
+  }
+  vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(thread_t));
+}
+
+static void *uncharted_gm_dump_main(void *arg) {
+  unsigned seconds = (unsigned)(uintptr_t)arg;
+  pthread_setname_np("uc:thread-dump");
+  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+  static UnchartedGmPrev prev[UNCHARTED_GM_MAX_THREADS];
+  unsigned nprev = 0;
+  for (;;) {
+    sleep(seconds);
+    uncharted_gm_dump(seconds, prev, &nprev);
+  }
+  return NULL;
+}
+
+void uncharted_game_mode_init(void) {
+  static int done;
+  if (done) return;
+  done = 1;
+  uncharted_gm_activity();
+  uncharted_game_mode_thread("main");
+  const char *dump = getenv("UNCHARTED_THREAD_DUMP");
+  long seconds = dump ? atol(dump) : 0;
+  if (seconds > 0) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, uncharted_gm_dump_main, (void *)(uintptr_t)seconds) == 0)
+      pthread_detach(t);
+  }
+}
+// --- uncharted game mode (END) ---
+'''
+
+
+def patch_game_mode(root: Path) -> None:
+    """Make the process a real-time game to macOS: an NSProcessInfo activity (no App Nap, no idle
+    sleep), the main and vblank threads at USER_INTERACTIVE, the vblank thread on a time-constraint
+    policy, and an opt-in per-thread dump (UNCHARTED_THREAD_DUMP=<s>). Switches: UNCHARTED_GAME_ACTIVITY=0,
+    UNCHARTED_GAME_QOS=0. Idempotent."""
+    pad = root / "runtime/modules/libScePad/ps4_pad.m"
+    source = pad.read_text(encoding="utf-8")
+    if GAME_MODE_PAD_MARKER not in source:
+        pad.write_text(source.rstrip("\n") + "\n" + GAME_MODE_PAD_BLOCK, encoding="utf-8")
+        print(f"game mode block appended ({pad.name})")
+
+    core = root / "runtime/core/recomp_runtime.c"
+    source = core.read_text(encoding="utf-8")
+    if "uncharted_game_mode_init" not in source:
+        old = ("GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,\n"
+               "                                  size_t image_size, const char *prog_name) {\n")
+        if source.count(old) != 1:
+            raise SystemExit(f"could not find recomp_init_runtime definition in {core}")
+        new = ("// uncharted game mode (ps4_pad.m): see patch_game_mode.\n"
+               "void uncharted_game_mode_init(void);\n" + old + "  uncharted_game_mode_init();\n")
+        core.write_text(source.replace(old, new, 1), encoding="utf-8")
+        print(f"game mode init call inserted ({core.name})")
+
+    vblank = root / "runtime/modules/libSceVideoOut/ps4_videoout.c"
+    source = vblank.read_text(encoding="utf-8")
+    if "uncharted_game_mode_thread" not in source:
+        old = "static void *vblank_thread_func(void *arg) {\n    (void)arg;\n"
+        if source.count(old) != 1:
+            raise SystemExit(f"could not find vblank_thread_func in {vblank}")
+        new = ("void uncharted_game_mode_thread(const char *role); // ps4_pad.m: see patch_game_mode\n"
+               + old + "    uncharted_game_mode_thread(\"vblank\");\n")
+        vblank.write_text(source.replace(old, new, 1), encoding="utf-8")
+        print(f"vblank thread game mode inserted ({vblank.name})")
+
+
+GAME_MODE_WAIT_MARKER = "// --- uncharted wait and guest QoS (BEGIN) ---"
+GAME_MODE_WAIT_BLOCK = r'''
+// --- uncharted wait and guest QoS (BEGIN) ---
+// UNCHARTED_WAIT_SPIN=1 (default OFF): the hot short waits (EOP spin in ps4_gnmdriver.c, timed mutex
+// in ps4_sync.c, AIO poll in ps4_aio.c) spin on the clock with a yield instead of usleep().
+// UNCHARTED_GM_GUEST_QOS=0 (default ON, needs UNCHARTED_GAME_QOS on): guest threads named
+// "Frame Submission" and "FlipHandler" (the flip path) run at USER_INTERACTIVE, unless PS4_THREAD_QOS
+// is set (explicit rules win). GPU Interrupts Handler threads are not raised: ~10 USER_INTERACTIVE
+// threads is the limit the GoW3 port measured (raising more starved the GPU threads).
+int uncharted_wait_spin_on(void) {
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("UNCHARTED_WAIT_SPIN");
+    v = (e && e[0] == '1');
+  }
+  return v;
+}
+
+void uncharted_spin_us(uint64_t us) {
+  struct timespec a, b;
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  for (;;) {
+#if defined(__aarch64__)
+    __builtin_arm_yield();
+#endif
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    int64_t ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000LL + (int64_t)(b.tv_nsec - a.tv_nsec);
+    if (ns >= (int64_t)us * 1000) return;
+  }
+}
+
+void uncharted_gm_guest_thread_qos(const char *name) {
+  if (!uncharted_gm_on("UNCHARTED_GAME_QOS") || !uncharted_gm_on("UNCHARTED_GM_GUEST_QOS")) return;
+  const char *rules = getenv("PS4_THREAD_QOS");
+  if (rules && rules[0]) return;
+  static const char *const prefixes[] = {"Frame Submission", "FlipHandler"};
+  for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; ++i) {
+    if (strncmp(name, prefixes[i], strlen(prefixes[i])) == 0) {
+      int err = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+      fprintf(stderr, "[game-mode] '%s': guest render-path QoS -> user-interactive%s\n", name,
+              err ? " (failed)" : "");
+      return;
+    }
+  }
+}
+// --- uncharted wait and guest QoS (END) ---
+'''
+
+
+def _wait_edit(path: Path, marker: str, old: str, new: str, count: int = 1) -> None:
+    source = path.read_text(encoding="utf-8")
+    if marker in source:
+        return
+    if source.count(old) != count:
+        raise SystemExit(f"anchor found {source.count(old)}x (want {count}) in {path}: {old[:60]!r}")
+    path.write_text(source.replace(old, new), encoding="utf-8")
+
+
+def patch_game_mode_waits(root: Path) -> None:
+    """Opt-in spinning for the hot short waits (UNCHARTED_WAIT_SPIN=1, default off) and the guest
+    render-path QoS (UNCHARTED_GM_GUEST_QOS=0 disables; default on). Idempotent."""
+    pad = root / "runtime/modules/libScePad/ps4_pad.m"
+    source = pad.read_text(encoding="utf-8")
+    if GAME_MODE_WAIT_MARKER not in source:
+        pad.write_text(source.rstrip("\n") + "\n" + GAME_MODE_WAIT_BLOCK, encoding="utf-8")
+        print(f"wait/guest-QoS block appended ({pad.name})")
+
+    thr = root / "runtime/kernel/threading/ps4_threading.c"
+    _wait_edit(thr, "void uncharted_gm_guest_thread_qos(const char *name);",
+               "static void *recomp_host_thread_runner(void *arg) {\n",
+               "void uncharted_gm_guest_thread_qos(const char *name); // ps4_pad.m: patch_game_mode_waits\n"
+               "static void *recomp_host_thread_runner(void *arg) {\n")
+    _wait_edit(thr, "    uncharted_gm_guest_thread_qos(t->name);",
+               "    guest_thread_apply_qos_rules(t->name);\n",
+               "    guest_thread_apply_qos_rules(t->name);\n    uncharted_gm_guest_thread_qos(t->name);\n")
+
+    gnm = root / "runtime/modules/libSceGnmDriver/ps4_gnmdriver.c"
+    _wait_edit(gnm, "int uncharted_wait_spin_on(void);",
+               "void ps4_eop_spin_yield(uint64_t cur, uint64_t target) {\n",
+               "int uncharted_wait_spin_on(void);\nvoid uncharted_spin_us(uint64_t us);\n"
+               "void ps4_eop_spin_yield(uint64_t cur, uint64_t target) {\n")
+    _wait_edit(gnm, "uncharted_spin_us(50);",
+               "    if (s_spins > 500) {\n        usleep(100);\n    }\n",
+               "    if (s_spins > 500) {\n        if (uncharted_wait_spin_on()) uncharted_spin_us(50);\n"
+               "        else usleep(100);\n    }\n")
+
+    sync = root / "runtime/kernel/sync/ps4_sync.c"
+    _wait_edit(sync, "int uncharted_wait_spin_on(void);",
+               "static int host_mutex_timedlock(pthread_mutex_t *m, uint64_t usec) {\n",
+               "int uncharted_wait_spin_on(void);\nvoid uncharted_spin_us(uint64_t us);\n"
+               "static int host_mutex_timedlock(pthread_mutex_t *m, uint64_t usec) {\n")
+    _wait_edit(sync, "uncharted_spin_us(20);",
+               "    if (usec - elapsed > 1000) {\n      usleep(50);\n    }\n",
+               "    if (usec - elapsed > 1000) {\n      if (uncharted_wait_spin_on()) uncharted_spin_us(20);\n"
+               "      else usleep(50);\n    }\n")
+
+    aio = root / "runtime/kernel/aio/ps4_aio.c"
+    source = aio.read_text(encoding="utf-8")
+    if "int uncharted_wait_spin_on(void);" not in source:
+        lines = source.splitlines(keepends=True)
+        first_inc = next(i for i, l in enumerate(lines) if l.startswith("#include"))
+        lines.insert(first_inc + 1, "int uncharted_wait_spin_on(void);\nvoid uncharted_spin_us(uint64_t us);\n")
+        source = "".join(lines)
+        if source.count("        usleep(10);\n") != 2:
+            raise SystemExit(f"expected 2 AIO usleep(10) polls in {aio}")
+        source = source.replace("        usleep(10);\n",
+                                "        if (uncharted_wait_spin_on()) uncharted_spin_us(10);\n"
+                                "        else usleep(10);\n")
+        aio.write_text(source, encoding="utf-8")
+    print(f"wait-spin and guest-QoS hooks applied ({root.name})")
+
+
+def patch_qos_upgrade(root: Path) -> None:
+    """Upgrade trees patched before the guest-main switch and the flip-path-only guest QoS list.
+    Exact-text replacements; no-op when already applied."""
+    pad = root / "runtime/modules/libScePad/ps4_pad.m"
+    source = pad.read_text(encoding="utf-8")
+    edits = [
+        ('void uncharted_game_mode_thread(const char *role) {\n  if (!uncharted_gm_on("UNCHARTED_GAME_QOS")) return;\n',
+         'void uncharted_game_mode_thread(const char *role) {\n  if (!uncharted_gm_on("UNCHARTED_GAME_QOS")) return;\n'
+         '  if (strcmp(role, "main") == 0 && !uncharted_gm_on("PS4_GUEST_MAIN_QOS")) return;\n'),
+        ('static const char *const prefixes[] = {"GPU Interrupts Handler", "Frame Submission", "FlipHandler"};',
+         'static const char *const prefixes[] = {"Frame Submission", "FlipHandler"};'),
+    ]
+    for old, new in edits:
+        if new in source:
+            continue
+        if source.count(old) != 1:
+            raise SystemExit(f"qos upgrade anchor not found in {pad}: {old[:50]!r}")
+        source = source.replace(old, new, 1)
+    pad.write_text(source, encoding="utf-8")
+    print(f"qos upgrade checked ({pad.name})")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", choices=("u1", "u2", "u3"), default="u1",
@@ -3523,6 +3846,10 @@ def main() -> None:
     patch_evf_handle_under_table_lock(args.root)
     patch_aio_id_skip_inflight(args.root)
     patch_fiber_range_helper_order(args.root)
+    patch_low_latency_sync(args.root)
+    patch_game_mode(args.root)
+    patch_game_mode_waits(args.root)
+    patch_qos_upgrade(args.root)
 
 
 # Upgrade path for trees generated before the unmap/trace fix. The same text is written into
@@ -6156,6 +6483,671 @@ int ps4_vfs_resolve(const char *guest_path, char *host_path, size_t host_path_sz
                            vfs, "VFS destroy anchor")
     vfs.write_text(source, encoding="utf-8")
 
+
+# ---------------------------------------------------------------------------------------------
+# Low-latency sync (UNCHARTED_LOW_LATENCY_SYNC). Spin before blocking, signal after unlock, and
+# opt-in wait statistics (UNCHARTED_TRACE_WAITS=1) for semaphores, event flags, equeues, condvars
+# and timed mutex locks. Every edit is an exact anchor; the whole set is applied per file once.
+# ---------------------------------------------------------------------------------------------
+
+LL_HEADER = r'''// Generated by scripts/arm64/patch_generated_runtime.py (patch_low_latency_sync).
+// Low-latency wait, spin and signal helpers for the kernel primitives: semaphores, event flags,
+// equeues, condvars and timed mutex locks. Switches are read once from the environment:
+//   UNCHARTED_LOW_LATENCY_SYNC=0        restore the previous wait, signal and poll behaviour (default 1).
+//   UNCHARTED_SPIN_US=<n>               a waiter whose predicate is not yet true spins this long before
+//                                       it blocks in the kernel (default 30, max 1000, 0 = off). A timed
+//                                       wait spins only when its timeout is under 1 ms, never longer than it.
+//   UNCHARTED_LL_SPIN_CONDVAR=0         no spin before condvar waits (the spin is on by default).
+//   UNCHARTED_LL_SIGNAL_AFTER_UNLOCK=0  semaphore and equeue wake-ups issued while the mutex is held (old).
+//   UNCHARTED_TRACE_WAITS=1             opt-in statistics, one line per primitive type every 5 s:
+//     [uncharted-waits] type=sema calls=N spun=N blocked=N blocked_ms=N avg_us=N wake_n=N wake_avg_us=N wake_max_us=N
+//   calls: waits entered; spun: satisfied while spinning; blocked: entered the kernel wait;
+//   blocked_ms: total time inside the waits; avg_us: blocked_ms / calls; wake_*: time from the last
+//   signal of the object (during the wait) to the waiter resuming.
+#pragma once
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static inline int ull_master(void) {
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("UNCHARTED_LOW_LATENCY_SYNC");
+    v = !(e && e[0] == '0');
+  }
+  return v;
+}
+
+static inline int64_t ull_spin_ns(void) {
+  static int64_t v = -1;
+  if (v < 0) {
+    const char *e = getenv("UNCHARTED_SPIN_US");
+    int64_t us = (e && e[0]) ? strtoll(e, NULL, 10) : 30;
+    if (us < 0) us = 0;
+    if (us > 1000) us = 1000;
+    v = ull_master() ? us * 1000 : 0;
+  }
+  return v;
+}
+
+static inline int ull_signal_after_unlock(void) {
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("UNCHARTED_LL_SIGNAL_AFTER_UNLOCK");
+    v = ull_master() && !(e && e[0] == '0');
+  }
+  return v;
+}
+
+static inline int ull_cond_spin_on(void) {
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("UNCHARTED_LL_SPIN_CONDVAR");
+    v = ull_master() && !(e && e[0] == '0');
+  }
+  return v;
+}
+
+static inline int ull_trace_waits(void) {
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("UNCHARTED_TRACE_WAITS");
+    v = !!(e && e[0] && e[0] != '0');
+  }
+  return v;
+}
+
+static inline uint64_t ull_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static inline void ull_relax(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+  __asm__ volatile("yield" ::: "memory");
+#else
+  __asm__ volatile("" ::: "memory");
+#endif
+}
+
+/* Spin budget in ns for a wait. Untimed: the full spin. Timed: none for a timer of 1 ms or more
+ * (the exact deadline is what it waits for); under 1 ms, at most the timeout itself. */
+static inline int64_t ull_spin_budget(int timed, uint64_t timeout_us) {
+  const int64_t s = ull_spin_ns();
+  if (!timed) return s;
+  if (!ull_master() || timeout_us >= 1000) return 0;
+  const int64_t cap = (int64_t)timeout_us * 1000;
+  return s < cap ? s : cap;
+}
+
+static inline int64_t ull_cond_spin_budget(int timed, uint64_t timeout_us) {
+  return ull_cond_spin_on() ? ull_spin_budget(timed, timeout_us) : 0;
+}
+
+typedef struct {
+  const char *type;
+  pthread_mutex_t lock;
+  uint64_t calls, spun, blocked, wait_ns, wake_n, wake_ns, wake_max_ns, report_ns;
+} UllStats;
+
+typedef struct {
+  int blocked;        /* entered the kernel wait */
+  int spun;           /* satisfied while spinning */
+  uint64_t signal_ns; /* last signal of the object when the waiter resumed (0: none traced) */
+} UllWait;
+
+/* One finished wait. Prints the 5 s table when due (a table is the counters since the last one). */
+static inline void ull_note(UllStats *st, uint64_t t0, const UllWait *w) {
+  const uint64_t now = ull_now_ns();
+  pthread_mutex_lock(&st->lock);
+  st->calls++;
+  if (w->spun) st->spun++;
+  if (w->blocked) st->blocked++;
+  st->wait_ns += now - t0;
+  if (w->blocked && w->signal_ns && w->signal_ns >= t0 && w->signal_ns <= now) {
+    const uint64_t lat = now - w->signal_ns;
+    st->wake_n++;
+    st->wake_ns += lat;
+    if (lat > st->wake_max_ns) st->wake_max_ns = lat;
+  }
+  if (!st->report_ns) st->report_ns = now;
+  if (now - st->report_ns >= 5000000000ull) {
+    const double calls = st->calls ? (double)st->calls : 1.0;
+    const double wake_calls = st->wake_n ? (double)st->wake_n : 1.0;
+    fprintf(stderr,
+            "[uncharted-waits] type=%s calls=%llu spun=%llu blocked=%llu blocked_ms=%.1f avg_us=%.1f "
+            "wake_n=%llu wake_avg_us=%.1f wake_max_us=%.1f\n",
+            st->type, (unsigned long long)st->calls, (unsigned long long)st->spun,
+            (unsigned long long)st->blocked, (double)st->wait_ns / 1e6,
+            (double)st->wait_ns / 1e3 / calls, (unsigned long long)st->wake_n,
+            (double)st->wake_ns / 1e3 / wake_calls, (double)st->wake_max_ns / 1e3);
+    fflush(stderr);
+    st->calls = st->spun = st->blocked = st->wait_ns = st->wake_n = st->wake_ns = st->wake_max_ns = 0;
+    st->report_ns = now;
+  }
+  pthread_mutex_unlock(&st->lock);
+}
+'''
+
+LL_SEMA_SIGNAL = r'''int sceKernelSignalSema(OrbisKernelSema sem, int32_t signalCount) {
+  if (signalCount <= 0) return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
+  RecompKernelSema *s = ksem_acquire(sem);
+  if (!s) return 0x80020003; // ORBIS_KERNEL_ERROR_ESRCH
+
+  int rc = 0;
+  int wake = 0; /* 0 none, 1 broadcast, 2 signalCount single wake-ups */
+  pthread_mutex_lock(&s->mutex);
+  if (s->magic != KSEM_MAGIC) {
+    rc = 0x80020003;
+  } else if (s->current_count + signalCount > s->max_count) {
+    rc = 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
+  } else {
+    s->current_count += signalCount;
+    if (sema_stats_on() || ull_trace_waits()) s->last_signal_ns = sema_now_ns();
+    // Wakes as many waiters as units arrived (each needs one), not all of them: God of War III's
+    // job workers wait on one semaphore and a broadcast per job woke all five, four to sleep
+    // again. A waiter needing more than one unit could miss its turn that way: then all wake.
+    wake = (s->multi_waiters > 0 || signalCount >= s->num_waiters) ? 1 : 2;
+    if (!ull_signal_after_unlock()) ksem_wake(s, wake, signalCount);
+  }
+  pthread_mutex_unlock(&s->mutex);
+  /* UNCHARTED_LL_SIGNAL_AFTER_UNLOCK: the woken waiter does not find the mutex still held. The
+   * semaphore is pinned (ksem_acquire) until ksem_release, so the condvar cannot be destroyed here. */
+  if (wake && ull_signal_after_unlock()) ksem_wake(s, wake, signalCount);
+  ksem_release(s);
+  return rc;
+}
+
+'''
+
+LL_SEMA_WAKE_HELPER = r'''static void ksem_wake(RecompKernelSema *s, int mode, int32_t n) {
+  if (mode == 1) {
+    pthread_cond_broadcast(&s->cond);
+  } else {
+    for (int32_t i = 0; i < n; i++) pthread_cond_signal(&s->cond);
+  }
+}
+
+'''
+
+LL_SEMA_WAIT = r'''static UllStats g_ull_sema = {"sema", PTHREAD_MUTEX_INITIALIZER};
+
+/* The wait itself (runs with the semaphore pinned). UNCHARTED_LOW_LATENCY_SYNC: the count is watched
+ * for up to UNCHARTED_SPIN_US before the waiter blocks; the deadline of a timed wait is fixed first. */
+static int ksem_wait_impl(RecompKernelSema *s, int32_t needCount, uint32_t *pTimeout, UllWait *w) {
+  const int legacy = uncharted_legacy_sync();
+  struct timespec mono_deadline = {0, 0};
+  if (pTimeout) uncharted_mono_deadline(&mono_deadline, *pTimeout);
+  pthread_mutex_lock(&s->mutex);
+  if (s->magic != KSEM_MAGIC) {
+    pthread_mutex_unlock(&s->mutex);
+    return 0x80020003;
+  }
+  if (s->current_count >= needCount) {
+    s->current_count -= needCount;
+    pthread_mutex_unlock(&s->mutex);
+    return 0;
+  }
+
+  if (pTimeout && *pTimeout == 0) {
+    pthread_mutex_unlock(&s->mutex);
+    return 0x8002003c; // ORBIS_KERNEL_ERROR_ETIMEDOUT
+  }
+
+  const int64_t spin = pTimeout ? (ull_master() ? ull_spin_budget(1, *pTimeout) : 0) : sema_spin_ns();
+  if (spin > 0) {
+    pthread_mutex_unlock(&s->mutex);
+    const int caught = sema_watch(&s->current_count, needCount, spin);
+    pthread_mutex_lock(&s->mutex);
+    if (s->magic != KSEM_MAGIC) {
+      pthread_mutex_unlock(&s->mutex);
+      return 0x80020003; // ORBIS_KERNEL_ERROR_ESRCH
+    }
+    if (caught && s->current_count >= needCount) {
+      s->current_count -= needCount;
+      pthread_mutex_unlock(&s->mutex);
+      w->spun = 1;
+      if (sema_stats_on()) {
+        pthread_mutex_lock(&g_sema_stats_lock);
+        ++g_sema_spin_hits;
+        pthread_mutex_unlock(&g_sema_stats_lock);
+      }
+      return 0;
+    }
+  }
+
+  int timed_out = 0;
+  s->num_waiters++;
+  if (needCount > 1) s->multi_waiters++;
+  w->blocked = 1;
+  while (s->magic == KSEM_MAGIC && s->current_count < needCount) {
+    if (pTimeout) {
+      if (uncharted_mono_expired(&mono_deadline)) {
+        timed_out = 1;
+        break;
+      }
+      struct timespec rt;
+      uncharted_mono_to_realtime(&mono_deadline, &rt);
+      if (pthread_cond_timedwait(&s->cond, &s->mutex, &rt) == ETIMEDOUT && legacy) {
+        timed_out = 1;
+        break;
+      }
+    } else {
+      pthread_cond_wait(&s->cond, &s->mutex);
+    }
+  }
+
+  s->num_waiters--;
+  if (needCount > 1) s->multi_waiters--;
+  if (timed_out && (legacy || s->current_count < needCount)) {
+    if (pTimeout) *pTimeout = 0;
+    pthread_mutex_unlock(&s->mutex);
+    return 0x8002003c; // ORBIS_KERNEL_ERROR_ETIMEDOUT
+  }
+  if (s->magic != KSEM_MAGIC) {
+    pthread_mutex_unlock(&s->mutex);
+    return 0x80020003; // ORBIS_KERNEL_ERROR_ESRCH
+  }
+
+  s->current_count -= needCount;
+  const uint64_t signal_ns = s->last_signal_ns;
+  w->signal_ns = signal_ns;
+  pthread_mutex_unlock(&s->mutex);
+  if (sema_stats_on()) sema_note_wake(signal_ns);
+  return 0;
+}
+
+/* Runs with the semaphore pinned. Item 19: after a timed wake the count is checked again, so a
+ * unit that arrived with the timeout is consumed rather than reported as a timeout. The deadline is
+ * monotonic. Legacy: the first ETIMEDOUT is a timeout. */
+static int ksem_wait_pinned(RecompKernelSema *s, int32_t needCount, uint32_t *pTimeout) {
+  const uint64_t t0 = ull_trace_waits() ? ull_now_ns() : 0;
+  UllWait w = {0, 0, 0};
+  const int rc = ksem_wait_impl(s, needCount, pTimeout, &w);
+  if (t0) ull_note(&g_ull_sema, t0, &w);
+  return rc;
+}
+
+int sceKernelWaitSema(OrbisKernelSema sem, int32_t needCount, uint32_t *pTimeout) {
+  if (needCount <= 0) return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
+  RecompKernelSema *s = ksem_acquire(sem);
+  if (!s) return 0x80020003; // ORBIS_KERNEL_ERROR_ESRCH
+  int rc = ksem_wait_pinned(s, needCount, pTimeout);
+  ksem_release(s);
+  return rc;
+}
+
+'''
+
+LL_EVF_WAIT = r'''static UllStats g_ull_evf = {"evf", PTHREAD_MUTEX_INITIALIZER};
+
+/* UNCHARTED_LOW_LATENCY_SYNC: watches the flag with its mutex released. The waiter is already counted
+ * in f->waiters, so the flag cannot be freed under the watch. The caller re-checks under the mutex. */
+static int evf_watch(RecompInternalEventFlag *f, uint64_t bitPattern, uint32_t waitMode, uint32_t gen, int64_t ns) {
+    const uint64_t deadline = ull_now_ns() + (uint64_t)ns;
+    do {
+        if (check_evf_condition(__atomic_load_n(&f->pattern, __ATOMIC_ACQUIRE), bitPattern, waitMode)) return 1;
+        if (__atomic_load_n(&f->cancel_gen, __ATOMIC_ACQUIRE) != gen) return 1;
+        if (__atomic_load_n(&f->magic, __ATOMIC_ACQUIRE) != EVF_MAGIC) return 1;
+        ull_relax();
+    } while (ull_now_ns() < deadline);
+    return 0;
+}
+
+static int32_t evf_wait_impl(OrbisKernelEventFlag id, uint64_t bitPattern, uint32_t waitMode, uint64_t *resultPattern, OrbisKernelUseconds *timeout, UllWait *w) {
+    const int legacy = uncharted_legacy_sync();
+    pthread_mutex_lock(&g_evf_table_lock);
+    RecompInternalEventFlag *f = get_evf(id);
+    if (!f) {
+        pthread_mutex_unlock(&g_evf_table_lock);
+        return (int32_t)SCE_KERNEL_ERROR_EINVAL;
+    }
+    pthread_mutex_lock(&f->mutex);
+    pthread_mutex_unlock(&g_evf_table_lock);
+
+    if (timeout && *timeout == 0) {
+        if (check_evf_condition(f->pattern, bitPattern, waitMode)) {
+            if (resultPattern) {
+                *resultPattern = f->pattern;
+            }
+            if (waitMode & SCE_KERNEL_EVF_WAITMODE_CLEAR_ALL) {
+                f->pattern = 0;
+            } else if (waitMode & SCE_KERNEL_EVF_WAITMODE_CLEAR_PAT) {
+                f->pattern &= ~bitPattern;
+            }
+            pthread_mutex_unlock(&f->mutex);
+            return 0;
+        }
+        if (resultPattern) {
+            *resultPattern = f->pattern;
+        }
+        pthread_mutex_unlock(&f->mutex);
+        return (int32_t)SCE_KERNEL_ERROR_ETIMEDOUT;
+    }
+
+    /* Item 20: a cancel bumps cancel_gen; waiters that see it leave with the cancel status. */
+    struct timespec mono_deadline = {0, 0};
+    if (timeout) uncharted_mono_deadline(&mono_deadline, *timeout);
+    const uint32_t gen = f->cancel_gen;
+    int timed_out = 0;
+    f->waiters++;
+    {
+        const int64_t spin = ull_spin_budget(timeout != NULL, timeout ? (uint64_t)*timeout : 0);
+        if (spin > 0 && !check_evf_condition(f->pattern, bitPattern, waitMode)) {
+            pthread_mutex_unlock(&f->mutex);
+            (void)evf_watch(f, bitPattern, waitMode, gen, spin);
+            pthread_mutex_lock(&f->mutex);
+            if (check_evf_condition(f->pattern, bitPattern, waitMode)) w->spun = 1;
+        }
+    }
+    while (f->magic == EVF_MAGIC && (legacy || f->cancel_gen == gen) &&
+           !check_evf_condition(f->pattern, bitPattern, waitMode)) {
+        w->blocked = 1;
+        if (timeout) {
+            if (uncharted_mono_expired(&mono_deadline)) {
+                timed_out = 1;
+                break;
+            }
+            struct timespec rt;
+            uncharted_mono_to_realtime(&mono_deadline, &rt);
+            if (pthread_cond_timedwait(&f->cond, &f->mutex, &rt) == ETIMEDOUT && legacy) {
+                timed_out = 1;
+                break;
+            }
+        } else {
+            pthread_cond_wait(&f->cond, &f->mutex);
+        }
+    }
+    f->waiters--;
+
+    if (f->magic != EVF_MAGIC) {
+        pthread_mutex_unlock(&f->mutex);
+        return (int32_t)SCE_KERNEL_ERROR_EINVAL;
+    }
+    if (!legacy && f->cancel_gen != gen) {
+        if (resultPattern) {
+            *resultPattern = f->pattern;
+        }
+        pthread_mutex_unlock(&f->mutex);
+        return UNCHARTED_EVF_CANCELED;
+    }
+    if (timed_out && (legacy || !check_evf_condition(f->pattern, bitPattern, waitMode))) {
+        if (resultPattern) {
+            *resultPattern = f->pattern;
+        }
+        if (timeout) {
+            *timeout = 0;
+        }
+        pthread_mutex_unlock(&f->mutex);
+        return (int32_t)SCE_KERNEL_ERROR_ETIMEDOUT;
+    }
+
+    if (resultPattern) {
+        *resultPattern = f->pattern;
+    }
+    if (waitMode & SCE_KERNEL_EVF_WAITMODE_CLEAR_ALL) {
+        f->pattern = 0;
+    } else if (waitMode & SCE_KERNEL_EVF_WAITMODE_CLEAR_PAT) {
+        f->pattern &= ~bitPattern;
+    }
+
+    w->signal_ns = f->last_set_ns;
+    pthread_mutex_unlock(&f->mutex);
+    return 0;
+}
+
+int32_t sceKernelWaitEventFlag(OrbisKernelEventFlag id, uint64_t bitPattern, uint32_t waitMode, uint64_t *resultPattern, OrbisKernelUseconds *timeout) {
+    const uint64_t t0 = ull_trace_waits() ? ull_now_ns() : 0;
+    UllWait w = {0, 0, 0};
+    const int32_t rc = evf_wait_impl(id, bitPattern, waitMode, resultPattern, timeout, &w);
+    if (t0) ull_note(&g_ull_evf, t0, &w);
+    return rc;
+}
+
+
+'''
+
+LL_EQ_POST = r'''int ps4_equeue_post_event(OrbisKernelEqueue id, uint64_t ident, int16_t filter, int64_t data, void *udata) {
+    pthread_mutex_lock(&g_eq_table_mutex);
+    KernelEqueueInternal *eq = equeue_pin_locked(id);
+    if (!eq) {
+        pthread_mutex_unlock(&g_eq_table_mutex);
+        return -EINVAL;
+    }
+
+    pthread_mutex_lock(&eq->mutex);
+    pthread_mutex_unlock(&g_eq_table_mutex);
+
+    int rc = eq->is_deleted ? -EINVAL : 0;
+    const int wake = rc == 0 && equeue_insert_locked(eq, ident, filter, data, udata, 0);
+    if (wake && ull_trace_waits()) eq->last_post_ns = ull_now_ns();
+    if (wake && !ull_signal_after_unlock()) pthread_cond_signal(&eq->cond);
+    pthread_mutex_unlock(&eq->mutex);
+    /* UNCHARTED_LL_SIGNAL_AFTER_UNLOCK: the queue is still pinned, so it cannot be freed before this. */
+    if (wake && ull_signal_after_unlock()) pthread_cond_signal(&eq->cond);
+    equeue_unpin(eq);
+    return rc;
+}
+
+'''
+
+LL_EQ_TRIGGER = r'''int ps4_equeue_trigger_event(OrbisKernelEqueue id, uint64_t ident, int16_t filter, int64_t data, void *udata) {
+    pthread_mutex_lock(&g_eq_table_mutex);
+    KernelEqueueInternal *eq = equeue_pin_locked(id);
+    if (!eq) {
+        pthread_mutex_unlock(&g_eq_table_mutex);
+        return -EINVAL;
+    }
+
+    pthread_mutex_lock(&eq->mutex);
+    pthread_mutex_unlock(&g_eq_table_mutex);
+
+    int rc = eq->is_deleted ? -EINVAL : 0;
+    if (rc == 0) {
+        (void)equeue_insert_locked(eq, ident, filter, data, udata, 1);
+        if (ull_trace_waits()) eq->last_post_ns = ull_now_ns();
+        // Broadcast: several threads may be blocked on the same queue.
+        if (!ull_signal_after_unlock()) pthread_cond_broadcast(&eq->cond);
+    }
+    pthread_mutex_unlock(&eq->mutex);
+    if (rc == 0 && ull_signal_after_unlock()) pthread_cond_broadcast(&eq->cond);
+    equeue_unpin(eq);
+    return rc;
+}
+
+'''
+
+LL_EQ_WATCH = r'''/* UNCHARTED_LOW_LATENCY_SYNC: watches the queue with its mutex released (the waiter is pinned). */
+static void equeue_watch(KernelEqueueInternal *eq, int64_t ns) {
+    const uint64_t deadline = ull_now_ns() + (uint64_t)ns;
+    do {
+        if (__atomic_load_n(&eq->count, __ATOMIC_ACQUIRE) > 0 || __atomic_load_n(&eq->is_deleted, __ATOMIC_ACQUIRE)) return;
+        ull_relax();
+    } while (ull_now_ns() < deadline);
+}
+
+static UllStats g_ull_equeue = {"equeue", PTHREAD_MUTEX_INITIALIZER};
+'''
+
+LL_EQ_WAIT_WRAP = r'''int sceKernelWaitEqueue(OrbisKernelEqueue id, OrbisKernelEvent *eventsOut, int numEvents, int *outCount, const uint32_t *timeout) {
+    const uint64_t t0 = ull_trace_waits() ? ull_now_ns() : 0;
+    UllWait w = {0, 0, 0};
+    const int rc = equeue_wait_impl(id, eventsOut, numEvents, outCount, timeout, &w);
+    if (t0) ull_note(&g_ull_equeue, t0, &w);
+    return rc;
+}
+
+'''
+
+LL_COND_HELPERS = r'''/* UNCHARTED_LOW_LATENCY_SYNC: every signal and broadcast moves the node's generation. A waiter that
+ * spins sees the move and returns as if woken: the guest re-checks its predicate under the mutex, the
+ * way POSIX requires for condvars, and a signal that wakes a blocked waiter still goes out too. */
+static CondNode *cond_node_of(pthread_cond_t *c) {
+  return (CondNode *)((char *)c - offsetof(CondNode, host_cond));
+}
+
+static void cond_note_signal(pthread_cond_t *c) {
+  CondNode *n = cond_node_of(c);
+  __atomic_add_fetch(&n->gen, 1, __ATOMIC_RELEASE);
+  if (ull_trace_waits()) __atomic_store_n(&n->last_signal_ns, ull_now_ns(), __ATOMIC_RELAXED);
+}
+
+static int cond_gen_watch(uint64_t *gen, uint64_t gen0, int64_t ns) {
+  const uint64_t deadline = ull_now_ns() + (uint64_t)ns;
+  do {
+    if (__atomic_load_n(gen, __ATOMIC_ACQUIRE) != gen0) return 1;
+    ull_relax();
+  } while (ull_now_ns() < deadline);
+  return 0;
+}
+
+/* Called with m held. spin_ns > 0 releases m and spins first; the guest's mutex is held again on return. */
+static int cond_wait_ll(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts, int64_t spin_ns, UllWait *w) {
+  if (spin_ns > 0) {
+    CondNode *n = cond_node_of(c);
+    const uint64_t gen0 = __atomic_load_n(&n->gen, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(m);
+    const int hit = cond_gen_watch(&n->gen, gen0, spin_ns);
+    pthread_mutex_lock(m);
+    if (hit) {
+      w->spun = 1;
+      return 0;
+    }
+  }
+  w->blocked = 1;
+  const int ret = ts ? pthread_cond_timedwait(c, m, ts) : pthread_cond_wait(c, m);
+  w->signal_ns = __atomic_load_n(&cond_node_of(c)->last_signal_ns, __ATOMIC_RELAXED);
+  return ret;
+}
+
+'''
+
+LL_CONDNODE = r'''typedef struct CondNode {
+  uint64_t guest_addr;
+  pthread_cond_t host_cond;
+  struct CondNode *next;
+  uint64_t gen;            /* UNCHARTED_LOW_LATENCY_SYNC: signal generation, see cond_note_signal */
+  uint64_t last_signal_ns; /* UNCHARTED_TRACE_WAITS: last signal time */
+} CondNode;
+
+static UllStats g_ull_cond = {"cond", PTHREAD_MUTEX_INITIALIZER};'''
+
+LL_MUTEX_SPIN = r'''  if (usec == 0) {
+    return EBUSY;
+  }
+  /* UNCHARTED_LOW_LATENCY_SYNC: a lock that is released within the spin is taken at once; the sleeps
+   * below are the fallback. The spin is never longer than the timeout. */
+  {
+    int64_t spin = ull_spin_ns();
+    if (spin > (int64_t)usec * 1000) spin = (int64_t)usec * 1000;
+    if (spin > 0) {
+      const uint64_t until = ull_now_ns() + (uint64_t)spin;
+      do {
+        ull_relax();
+        if (pthread_mutex_trylock(m) == 0) return 0;
+      } while (ull_now_ns() < until);
+    }
+  }
+  struct timespec start, now;
+'''
+
+
+def patch_low_latency_sync(root: Path) -> None:
+    """Low-latency sync (see runtime/core/uncharted_low_latency.h for the switches). Spin before the
+    kernel wait for semaphores, event flags, equeues, condvars and timed mutex locks; semaphore and
+    equeue wake-ups after the mutex is released; opt-in wait statistics. Idempotent per file."""
+    (root / "runtime/core/uncharted_low_latency.h").write_text(LL_HEADER, encoding="utf-8")
+    include = '#include "../../core/uncharted_low_latency.h"\n'
+
+    sema = root / "runtime/kernel/sync/ps4_semaphore.c"
+    text = sema.read_text(encoding="utf-8")
+    if include not in text:
+        text = _once(text, '#include "../../core/uncharted_wait_bt.h"\n',
+                     '#include "../../core/uncharted_wait_bt.h"\n' + include, sema)
+        text = _once(text, "static int64_t sema_spin_ns(void) {\n",
+                     "static int64_t sema_spin_ns(void) {\n  if (ull_master()) return ull_spin_ns(); /* UNCHARTED_SPIN_US */\n",
+                     sema)
+        text = _region(text, "int sceKernelSignalSema(OrbisKernelSema sem, int32_t signalCount) {",
+                       "/* Runs with the semaphore pinned.", LL_SEMA_WAKE_HELPER + LL_SEMA_SIGNAL, sema)
+        text = _region(text, "static int ksem_wait_pinned(", "int sceKernelPollSema(", LL_SEMA_WAIT, sema)
+        sema.write_text(text, encoding="utf-8")
+
+    evf = root / "runtime/kernel/sync/ps4_event_flag.c"
+    text = evf.read_text(encoding="utf-8")
+    if include not in text:
+        text = _once(text, "#define MAX_EVENT_FLAGS 1024\n", include + "#define MAX_EVENT_FLAGS 1024\n", evf)
+        text = _once(text, "    int waiters;         /* threads inside sceKernelWaitEventFlag */\n} RecompInternalEventFlag;",
+                     "    int waiters;         /* threads inside sceKernelWaitEventFlag */\n"
+                     "    uint64_t last_set_ns; /* UNCHARTED_TRACE_WAITS: last set, for the wake-up latency */\n"
+                     "} RecompInternalEventFlag;", evf)
+        text = _once(text, "    f->pattern |= bitPattern;\n    pthread_cond_broadcast(&f->cond);",
+                     "    f->pattern |= bitPattern;\n    if (ull_trace_waits()) f->last_set_ns = ull_now_ns();\n"
+                     "    pthread_cond_broadcast(&f->cond);", evf)
+        text = _region(text, "int32_t sceKernelWaitEventFlag(", "// Guest shims", LL_EVF_WAIT, evf)
+        evf.write_text(text, encoding="utf-8")
+
+    eq = root / "runtime/kernel/equeue/ps4_equeue.c"
+    text = eq.read_text(encoding="utf-8")
+    if include not in text:
+        text = _once(text, "#include <sys/time.h>\n", "#include <sys/time.h>\n" + include, eq)
+        text = _once(text, "    int count;\n} KernelEqueueInternal;",
+                     "    int count;\n    uint64_t last_post_ns; /* UNCHARTED_TRACE_WAITS: last post, for the wake-up latency */\n"
+                     "} KernelEqueueInternal;", eq)
+        text = _once(text, "static KernelEqueueInternal g_equeues[MAX_EQUEUES];",
+                     LL_EQ_WATCH + "static KernelEqueueInternal g_equeues[MAX_EQUEUES];", eq)
+        text = _region(text, "int ps4_equeue_post_event(", "int ps4_equeue_exists(", LL_EQ_POST, eq)
+        text = _region(text, "int ps4_equeue_trigger_event(", "static void remove_events_locked(", LL_EQ_TRIGGER, eq)
+        text = _once(text, "int sceKernelWaitEqueue(OrbisKernelEqueue id, OrbisKernelEvent *eventsOut, int numEvents, int *outCount, const uint32_t *timeout) {",
+                     "static int equeue_wait_impl(OrbisKernelEqueue id, OrbisKernelEvent *eventsOut, int numEvents, int *outCount, const uint32_t *timeout, UllWait *w) {", eq)
+        text = _once(text, "void shim_sceKernelCreateEqueue(GuestContext *ctx) {",
+                     LL_EQ_WAIT_WRAP + "void shim_sceKernelCreateEqueue(GuestContext *ctx) {", eq)
+        text = _once(text, "    if (!(timeout && *timeout == 0)) {\n        while (eq->count == 0 && !eq->is_deleted) {\n",
+                     "    if (!(timeout && *timeout == 0)) {\n"
+                     "        /* UNCHARTED_LOW_LATENCY_SYNC: spin (queue unlocked, still pinned) before the kernel wait. */\n"
+                     "        const int64_t spin = ull_spin_budget(timeout != NULL, timeout ? (uint64_t)*timeout : 0);\n"
+                     "        if (spin > 0 && eq->count == 0 && !eq->is_deleted) {\n"
+                     "            pthread_mutex_unlock(&eq->mutex);\n"
+                     "            equeue_watch(eq, spin);\n"
+                     "            pthread_mutex_lock(&eq->mutex);\n"
+                     "            if (eq->count > 0) w->spun = 1;\n"
+                     "        }\n"
+                     "        if (eq->count == 0 && !eq->is_deleted) w->blocked = 1;\n"
+                     "        while (eq->count == 0 && !eq->is_deleted) {\n", eq)
+        text = _once(text, "    if (outCount) {\n        *outCount = n;\n    }\n\n    pthread_mutex_unlock(&eq->mutex);\n",
+                     "    if (outCount) {\n        *outCount = n;\n    }\n    w->signal_ns = eq->last_post_ns;\n\n    pthread_mutex_unlock(&eq->mutex);\n", eq)
+        eq.write_text(text, encoding="utf-8")
+
+    cond = root / "runtime/kernel/sync/ps4_sync.c"
+    text = cond.read_text(encoding="utf-8")
+    if include not in text:
+        text = _once(text, '#include "../../core/uncharted_wait_bt.h"\n', '#include "../../core/uncharted_wait_bt.h"\n' + include, cond)
+        text = _once(text, "typedef struct CondNode {\n  uint64_t guest_addr;\n  pthread_cond_t host_cond;\n  struct CondNode *next;\n} CondNode;",
+                     LL_CONDNODE, cond)
+        text = _once(text, "static uint64_t resolve_cond_obj(GuestContext *ctx, uint64_t cond_addr, int auto_create) {",
+                     LL_COND_HELPERS + "static uint64_t resolve_cond_obj(GuestContext *ctx, uint64_t cond_addr, int auto_create) {", cond)
+        text = _once(text, "  int ret = pthread_cond_wait(c, m);\n",
+                     "  UllWait w = {0, 0, 0};\n  const uint64_t t0 = ull_trace_waits() ? ull_now_ns() : 0;\n"
+                     "  const int ret = cond_wait_ll(c, m, NULL, ull_cond_spin_budget(0, 0), &w);\n"
+                     "  if (t0) ull_note(&g_ull_cond, t0, &w);\n", cond)
+        text = _once(text, "  int ret = pthread_cond_timedwait(c, m, abstime_addr ? &ts : NULL);\n",
+                     "  UllWait w = {0, 0, 0};\n  const uint64_t t0 = ull_trace_waits() ? ull_now_ns() : 0;\n"
+                     "  const int ret = cond_wait_ll(c, m, abstime_addr ? &ts : NULL, 0, &w);\n"
+                     "  if (t0) ull_note(&g_ull_cond, t0, &w);\n", cond)
+        text = _once(text, "  ctx->rax = (uint64_t)pthread_cond_signal(c);\n",
+                     "  ctx->rax = (uint64_t)pthread_cond_signal(c);\n  cond_note_signal(c);\n", cond)
+        text = _once(text, "  ctx->rax = (uint64_t)pthread_cond_broadcast(c);\n",
+                     "  ctx->rax = (uint64_t)pthread_cond_broadcast(c);\n  cond_note_signal(c);\n", cond)
+        text = _once(text, "  int ret = pthread_cond_timedwait(c, m, &ts);\n",
+                     "  UllWait w = {0, 0, 0};\n  const uint64_t t0 = ull_trace_waits() ? ull_now_ns() : 0;\n"
+                     "  const int ret = cond_wait_ll(c, m, &ts, ull_cond_spin_budget(1, usec), &w);\n"
+                     "  if (t0) ull_note(&g_ull_cond, t0, &w);\n", cond)
+        text = _once(text, "  if (usec == 0) {\n    return EBUSY;\n  }\n  struct timespec start, now;\n", LL_MUTEX_SPIN, cond)
+        cond.write_text(text, encoding="utf-8")
 
 if __name__ == "__main__":
     main()

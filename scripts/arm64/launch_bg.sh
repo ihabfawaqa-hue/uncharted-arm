@@ -18,6 +18,13 @@ export GOW3_DUMP_DIR="$P/dump" GOW3_FRAME_DUMP_TRIGGER="$P/triggers/display" GOW
 export PS4_PAD_CTL="$P/pad.ctl" PS4_SAVEDATA_DIALOG_AUTO=0
 # Test runs are silent by default; pass PS4_AUDIO_MUTE=0 to hear the game.
 export PS4_AUDIO_MUTE=1
+# Experimental low-latency sync (spin-before-block, condvar spin): off for test runs until proven;
+# pass UNCHARTED_LOW_LATENCY_SYNC=1 to test it.
+export UNCHARTED_LOW_LATENCY_SYNC="${UNCHARTED_LOW_LATENCY_SYNC:-0}"
+# The game-mode block (App Nap activity + QoS/time-constraint threads) made a run never present a
+# frame (flips=0) in the sync agent's repro; off for test runs until the culprit switch is fixed.
+export UNCHARTED_GAME_ACTIVITY="${UNCHARTED_GAME_ACTIVITY:-0}"
+export UNCHARTED_GAME_QOS="${UNCHARTED_GAME_QOS:-0}"
 for kv in "$@"; do
   [[ "$kv" == *=* && "${kv%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "bad VAR=value: $kv" >&2; exit 2; }
   export "$kv"

@@ -6546,6 +6546,465 @@ def patch_shader_hle_default_return(root: Path) -> None:
     )
 
 
+# ---- UNCHARTED_TRACE_SYNC=1 (opt-in, inert when unset): time that threads spend blocked on the
+# GPU ("leaf" sites) and inside synchronous readbacks ("path" sites, inclusive, overlapping the
+# leaves), printed every 5 s as [uncharted-sync] lines. Written by patch_uncharted_sync_trace.
+
+UC_SYNC_HEADER = r'''// SPDX-License-Identifier: GPL-2.0-or-later
+// uncharted-arm diagnostic, opt-in with UNCHARTED_TRACE_SYNC=1. Inert when unset.
+// Leaf sites: the calling thread blocks on the GPU timeline, a fence, a host copy or a sync
+// round trip. Path sites: inclusive time of a synchronous readback (they overlap the leaves).
+// Every 5 s the top 12 sites of each kind are printed to stderr as [uncharted-sync] lines.
+#pragma once
+#include <pthread.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace UnchartedSync {
+
+struct Agg {
+    std::uint64_t calls = 0;
+    std::uint64_t ns = 0;
+};
+
+inline std::mutex& Mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+// Key: "kind|site|thread".
+inline std::map<std::string, Agg>& Sites() {
+    static std::map<std::string, Agg> sites;
+    return sites;
+}
+
+inline void Dump() {
+    std::map<std::string, Agg> window;
+    {
+        std::scoped_lock lk{Mutex()};
+        window.swap(Sites());
+    }
+    struct Row {
+        std::string kind;
+        std::string site;
+        std::string thread;
+        Agg agg;
+    };
+    std::vector<Row> leaf;
+    std::vector<Row> path;
+    double leaf_ms = 0.0;
+    double path_ms = 0.0;
+    for (const auto& [key, agg] : window) {
+        const auto first = key.find('|');
+        const auto second = key.find('|', first + 1);
+        Row row{key.substr(0, first), key.substr(first + 1, second - first - 1),
+                key.substr(second + 1), agg};
+        if (row.kind == "leaf") {
+            leaf_ms += static_cast<double>(agg.ns) / 1e6;
+            leaf.push_back(row);
+        } else {
+            path_ms += static_cast<double>(agg.ns) / 1e6;
+            path.push_back(row);
+        }
+    }
+    const auto by_time = [](const Row& a, const Row& b) { return a.agg.ns > b.agg.ns; };
+    std::sort(leaf.begin(), leaf.end(), by_time);
+    std::sort(path.begin(), path.end(), by_time);
+    std::fprintf(stderr,
+                 "[uncharted-sync] window=5s summary leaf_blocked_ms=%.1f path_inclusive_ms=%.1f\n",
+                 leaf_ms, path_ms);
+    for (const auto* rows : {&leaf, &path}) {
+        std::size_t shown = 0;
+        for (const auto& row : *rows) {
+            if (shown++ == 12) {
+                break;
+            }
+            const double total_ms = static_cast<double>(row.agg.ns) / 1e6;
+            const double avg_us = row.agg.calls ? static_cast<double>(row.agg.ns) / 1e3 /
+                                                      static_cast<double>(row.agg.calls)
+                                                : 0.0;
+            std::fprintf(stderr,
+                         "[uncharted-sync] window=5s kind=%s site=%s thread=%s calls=%llu "
+                         "total_ms=%.2f avg_us=%.1f\n",
+                         row.kind.c_str(), row.site.c_str(), row.thread.c_str(),
+                         static_cast<unsigned long long>(row.agg.calls), total_ms, avg_us);
+        }
+    }
+    std::fflush(stderr);
+}
+
+inline bool Enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_TRACE_SYNC");
+        if (!(env && env[0] == '1')) {
+            return false;
+        }
+        std::thread([] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                Dump();
+            }
+        }).detach();
+        return true;
+    }();
+    return enabled;
+}
+
+inline std::string ThreadClass() {
+    char name[64]{};
+    pthread_getname_np(pthread_self(), name, sizeof(name));
+    if (name[0] != '\0') {
+        std::string text{name};
+        if (text.rfind("gow3:", 0) == 0) {
+            text.erase(0, 5);
+        }
+        return text;
+    }
+    const auto id = std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000;
+    return "tid" + std::to_string(id);
+}
+
+// RAII timer. Disabled: one branch on a cached flag, no allocation.
+class Scope {
+public:
+    Scope(bool leaf, const char* site, const char* file = nullptr, unsigned line = 0) {
+        if (!Enabled()) {
+            return;
+        }
+        on_ = true;
+        leaf_ = leaf;
+        name_ = site;
+        if (file) {
+            const char* base = std::strrchr(file, '/');
+            name_ += '@';
+            name_ += base ? base + 1 : file;
+            name_ += ':';
+            name_ += std::to_string(line);
+        }
+        start_ = std::chrono::steady_clock::now();
+    }
+    ~Scope() {
+        if (!on_) {
+            return;
+        }
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start_).count();
+        const std::string key = std::string(leaf_ ? "leaf|" : "path|") + name_ + "|" + ThreadClass();
+        std::scoped_lock lk{Mutex()};
+        Agg& agg = Sites()[key];
+        agg.calls++;
+        agg.ns += static_cast<std::uint64_t>(ns);
+    }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+    std::string name_;
+    std::chrono::steady_clock::time_point start_{};
+    bool on_ = false;
+    bool leaf_ = false;
+};
+
+} // namespace UnchartedSync
+'''
+UC_SYNC_INCLUDE = '#include "video_core/uncharted_sync_trace.h"\n'
+
+
+def _uc_sync_apply(path: Path, include_anchor: str, edits: list) -> None:
+    text = path.read_text(encoding="utf-8")
+    if "UnchartedSync::Scope" in text:
+        return
+    for old, new, label in edits:
+        text = _uc_once(text, old, new, f"{path.name} {label}")
+    text = _uc_once(text, include_anchor, include_anchor + UC_SYNC_INCLUDE, f"{path.name} include")
+    path.write_text(text, encoding="utf-8")
+
+
+def patch_uncharted_sync_trace(root: Path) -> None:
+    """UNCHARTED_TRACE_SYNC=1 (opt-in): per-site blocked time (leaf) and readback time (path)."""
+    header = root / "shadps4/video_core/uncharted_sync_trace.h"
+    if not header.exists() or header.read_text(encoding="utf-8") != UC_SYNC_HEADER:
+        header.write_text(UC_SYNC_HEADER, encoding="utf-8")
+    vk = root / "shadps4/video_core/renderer_vulkan"
+    buf = root / "shadps4/video_core/buffer_cache"
+    tex = root / "shadps4/video_core/texture_cache"
+    sync_scope = 'UnchartedSync::Scope sync_scope{'
+    _uc_sync_apply(vk / "vk_scheduler.cpp", '#include "video_core/renderer_vulkan/vk_tick_work.h"\n', [
+        ("void Scheduler::Wait(u64 tick, std::source_location caller, u64 submit_ns) {\n",
+         "void Scheduler::Wait(u64 tick, std::source_location caller, u64 submit_ns) {\n"
+         "    " + sync_scope + 'true, "scheduler.Wait", caller.file_name(), caller.line()};\n',
+         "Scheduler::Wait"),
+        ("        Gow3Stats::WaitTimer timer{Gow3Stats::host_copies_wait_ns};\n        Gow3Stats::host_copy_waits",
+         "        " + sync_scope + 'true, "scheduler.WaitHostCopies"};\n'
+         "        Gow3Stats::WaitTimer timer{Gow3Stats::host_copies_wait_ns};\n        Gow3Stats::host_copy_waits",
+         "WaitHostCopies"),
+        ("    Gow3Stats::WaitTimer timer{Gow3Stats::copy_threads_wait_ns};\n",
+         "    " + sync_scope + 'true, "scheduler.CopyThreadsWait"};\n'
+         "    Gow3Stats::WaitTimer timer{Gow3Stats::copy_threads_wait_ns};\n",
+         "CopyThreadsWait"),
+        ("    Gow3Stats::WaitTimer timer{Gow3Stats::host_copies_wait_ns};\n    KickRecording(true);\n    while (deferred_signals_done",
+         "    " + sync_scope + 'true, "scheduler.WaitDeferredSignals"};\n'
+         "    Gow3Stats::WaitTimer timer{Gow3Stats::host_copies_wait_ns};\n    KickRecording(true);\n    while (deferred_signals_done",
+         "WaitDeferredSignals"),
+        ("    Gow3Stats::WaitTimer timer{Gow3Stats::sync_recording_ns};\n",
+         "    " + sync_scope + 'true, "scheduler.SyncRecording"};\n'
+         "    Gow3Stats::WaitTimer timer{Gow3Stats::sync_recording_ns};\n",
+         "SyncRecording"),
+        ("        work_semaphore.Wait(op.gpu_tick);\n",
+         "        " + sync_scope + 'true, "scheduler.priorityOp.Wait"};\n'
+         "        work_semaphore.Wait(op.gpu_tick);\n",
+         "priority op wait"),
+    ])
+    _uc_sync_apply(vk / "vk_presenter.cpp", '#include "common/debug.h"\n', [
+        ("        vk::Result result = instance.GetDevice().waitForFences(frame->present_done, false,\n",
+         "        " + sync_scope + 'true, "presenter.waitForFences"};\n'
+         "        vk::Result result = instance.GetDevice().waitForFences(frame->present_done, false,\n",
+         "present fence wait"),
+        ("    const auto wait = [&]() {\n",
+         "    const auto wait = [&]() {\n"
+         "        " + sync_scope + 'true, "presenter.waitForFences.lambda"};\n',
+         "present fence wait lambda"),
+    ])
+    _uc_sync_apply(vk / "vk_shader_hle.cpp", '#include "video_core/renderer_vulkan/vk_runtime.h"\n', [
+        ("        buffer_cache.ReadMemory(src.base_address, size, false, true);\n",
+         "        " + sync_scope + 'false, "scalar_copy_hle:ReadMemory"};\n'
+         "        buffer_cache.ReadMemory(src.base_address, size, false, true);\n",
+         "scalar copy readback"),
+    ])
+    _uc_sync_apply(vk / "vk_rasterizer.cpp", '#include "video_core/renderer_vulkan/vk_tick_work.h"\n', [
+        ("bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {\n",
+         "bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {\n"
+         "    " + sync_scope + 'false, "rast:ReadMemory"};\n',
+         "Rasterizer::ReadMemory"),
+        ("void Rasterizer::ReadBackSmallWrittenBuffers() {\n",
+         "void Rasterizer::ReadBackSmallWrittenBuffers() {\n"
+         "    " + sync_scope + 'false, "small_written:ReadBackSmallWrittenBuffers"};\n',
+         "ReadBackSmallWrittenBuffers"),
+        ("            buffer_cache.ReadMemory(address, size, false, true);\n",
+         "            " + sync_scope + 'false, "small_written:ReadMemory"};\n'
+         "            buffer_cache.ReadMemory(address, size, false, true);\n",
+         "small written readback"),
+        ("void Rasterizer::ProcessDownloadImages() {\n",
+         "void Rasterizer::ProcessDownloadImages() {\n"
+         "    " + sync_scope + 'false, "eop:ProcessDownloadImages"};\n',
+         "ProcessDownloadImages"),
+    ])
+    _uc_sync_apply(buf / "buffer_cache.cpp", '#include "gow3_toggles.h"\n', [
+        ("void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {\n",
+         "void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {\n"
+         "    " + sync_scope + 'false, "buffer:ReadMemory"};\n',
+         "BufferCache::ReadMemory"),
+        ("void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {\n",
+         "void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {\n"
+         "    " + sync_scope + 'false, "buffer:DownloadMemory"};\n',
+         "BufferCache::DownloadMemory"),
+    ])
+    _uc_sync_apply(tex / "texture_cache.cpp", '#include "gow3_toggles.h"\n', [
+        ("bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,\n"
+         "                                    ReadbackSource source) {\n",
+         "bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,\n"
+         "                                    ReadbackSource source) {\n"
+         "    " + sync_scope + 'false, "texture:ResolveReadbacks"};\n',
+         "ResolveReadbacks"),
+    ])
+    _uc_sync_apply(root / "shadps4/video_core/page_manager.cpp", '#include "common/assert.h"\n', [
+        ("            handled = rasterizer->ReadMemory(addr, 8, is_gpu_thread);\n",
+         "            " + sync_scope + 'false, "fault:ReadMemory"};\n'
+         "            handled = rasterizer->ReadMemory(addr, 8, is_gpu_thread);\n",
+         "fault read"),
+    ])
+    _uc_sync_apply(root / "shadps4/video_core/amdgpu/liverpool.h", "#pragma once\n", [
+        ("            sem.acquire();\n        } else {\n",
+         "            " + sync_scope + 'true, "liverpool:SendCommandWait"};\n'
+         "            sem.acquire();\n        } else {\n",
+         "SendCommand wait"),
+    ])
+    print("uncharted sync trace applied")
+
+
+# ---- UNCHARTED_SYNC_COALESCE=1 (opt-in, default off): option B. The readbacks an end-of-pipe event
+# issues (image downloads, small written buffers, buffer downloads they make) record their copies
+# and defer the Finish and the guest write-back; the event then drains once and runs the deferred
+# write-backs in order before its label is written. Other readbacks (scalar copy, page faults,
+# CPU reads, arena migration) keep the immediate path. Written by patch_uncharted_coalesce.
+
+UC_COALESCE_HEADER = r'''// SPDX-License-Identifier: GPL-2.0-or-later
+// uncharted-arm diagnostic/perf switch, opt-in with UNCHARTED_SYNC_COALESCE=1 (default off).
+// Within one end-of-pipe event (RunEventWriteEop) the readbacks defer their GPU drain and guest
+// write-back; End() drains once and runs the deferred work in order, before the event's label.
+#pragma once
+#include <cstdlib>
+#include <functional>
+#include <vector>
+#include "video_core/uncharted_sync_trace.h"
+
+namespace UnchartedCoalesce {
+
+inline bool Enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_SYNC_COALESCE");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
+inline int& Depth() {
+    static thread_local int depth = 0;
+    return depth;
+}
+
+inline std::vector<std::function<void()>>& Queue() {
+    static thread_local std::vector<std::function<void()>> queue;
+    return queue;
+}
+
+// True inside an end-of-pipe event on this thread: readbacks may defer their drain.
+inline bool Active() {
+    return Depth() > 0;
+}
+
+inline void Begin() {
+    if (Enabled()) {
+        ++Depth();
+    }
+}
+
+inline void Defer(std::function<void()> fn) {
+    UnchartedSync::Scope count{false, "coalesce:deferred"};
+    Queue().push_back(std::move(fn));
+}
+
+// Ends the event: one drain (only when something was deferred), then the deferred work in order.
+template <typename Drain>
+inline void End(Drain&& drain) {
+    if (!Enabled()) {
+        return;
+    }
+    --Depth();
+    auto& queue = Queue();
+    if (queue.empty()) {
+        return;
+    }
+    auto work = std::move(queue);
+    queue.clear();
+    {
+        UnchartedSync::Scope drain_scope{false, "coalesce:drain"};
+        drain();
+    }
+    for (auto& fn : work) {
+        fn();
+    }
+}
+
+} // namespace UnchartedCoalesce
+'''
+
+
+def patch_uncharted_coalesce(root: Path) -> None:
+    """UNCHARTED_SYNC_COALESCE=1 (opt-in): one GPU drain per end-of-pipe event (option B)."""
+    header = root / "shadps4/video_core/uncharted_coalesce.h"
+    if not header.exists() or header.read_text(encoding="utf-8") != UC_COALESCE_HEADER:
+        header.write_text(UC_COALESCE_HEADER, encoding="utf-8")
+    inc = '#include "video_core/uncharted_coalesce.h"\n'
+    # liverpool.cpp: the EOP event opens the scope around its readbacks and closes it before the label.
+    liverpool = root / "shadps4/video_core/amdgpu/liverpool.cpp"
+    text = liverpool.read_text(encoding="utf-8")
+    if "UnchartedCoalesce::Begin();" not in text:
+        text = _uc_once(text, '#include "video_core/renderer_vulkan/vk_tick_work.h"\n',
+                        '#include "video_core/renderer_vulkan/vk_tick_work.h"\n' + inc, "liverpool include")
+        text = _uc_once(
+            text,
+            "    rasterizer.ProcessDownloadImages();\n"
+            "    // UNCHARTED_READBACK_SMALL_BUFFERS: small GPU results since the last event go to guest memory.\n"
+            "    rasterizer.ReadBackSmallWrittenBuffers();\n",
+            "    UnchartedCoalesce::Begin();\n"
+            "    rasterizer.ProcessDownloadImages();\n"
+            "    // UNCHARTED_READBACK_SMALL_BUFFERS: small GPU results since the last event go to guest memory.\n"
+            "    rasterizer.ReadBackSmallWrittenBuffers();\n"
+            "    UnchartedCoalesce::End([&rasterizer] { rasterizer.Finish(); });\n",
+            "liverpool EOP scope")
+        liverpool.write_text(text, encoding="utf-8")
+    # texture_cache.cpp: the end-of-pipe image download defers its drain and write-back.
+    tex = root / "shadps4/video_core/texture_cache/texture_cache.cpp"
+    text = tex.read_text(encoding="utf-8")
+    if "UnchartedCoalesce::Active()" not in text:
+        text = _uc_once(text, '#include "video_core/uncharted_sync_trace.h"\n',
+                        '#include "video_core/uncharted_sync_trace.h"\n' + inc, "texture include")
+        text = _uc_once(
+            text,
+            "    const auto start = std::chrono::steady_clock::now();\n"
+            "    scheduler.Finish();\n"
+            "    u64 bytes = 0;\n",
+            "    if (UnchartedCoalesce::Active()) {\n"
+            "        // Deferred to the end of the event: one drain for all of its readbacks.\n"
+            "        auto keep = std::make_shared<boost::container::small_vector<PendingDownload, 16>>(\n"
+            "            std::move(pending));\n"
+            "        UnchartedCoalesce::Defer([this, keep] {\n"
+            "            for (const PendingDownload& download : *keep) {\n"
+            "                download.staging.Invalidate();\n"
+            "                Core::Memory::Instance()->TryWriteBacking(download.guest_address,\n"
+            "                                                          download.staging.mapped, download.size);\n"
+            "                runtime.GetStagingPool().FreeDeferred(download.staging);\n"
+            "            }\n"
+            "        });\n"
+            "        return;\n"
+            "    }\n"
+            "    const auto start = std::chrono::steady_clock::now();\n"
+            "    scheduler.Finish();\n"
+            "    u64 bytes = 0;\n",
+            "texture deferred download")
+        tex.write_text(text, encoding="utf-8")
+    # buffer_cache.cpp: DownloadMemory's write-back becomes a closure; deferred inside an event.
+    buf = root / "shadps4/video_core/buffer_cache/buffer_cache.cpp"
+    text = buf.read_text(encoding="utf-8")
+    if "UnchartedCoalesce::Active()" not in text:
+        text = _uc_once(text, '#include "video_core/uncharted_sync_trace.h"\n',
+                        '#include "video_core/uncharted_sync_trace.h"\n' + inc, "buffer include")
+        text = _uc_once(
+            text,
+            "    runtime.CopyBuffer(arena, download.buffer, copies);\n"
+            "    scheduler.Finish();\n"
+            "\n"
+            "    download.buffer->Invalidate(download.offset, download.size);\n"
+            "    bool written_back = true;\n",
+            "    runtime.CopyBuffer(arena, download.buffer, copies);\n"
+            "    const auto write_back = [this, arena_base, device_addr, size, download, copies] {\n"
+            "    download.buffer->Invalidate(download.offset, download.size);\n"
+            "    bool written_back = true;\n",
+            "buffer download head")
+        text = _uc_once(
+            text,
+            "    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);\n"
+            "}\n"
+            "\n"
+            "namespace {\n",
+            "    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);\n"
+            "    };\n"
+            "    if (UnchartedCoalesce::Active()) {\n"
+            "        UnchartedCoalesce::Defer(write_back);\n"
+            "        return;\n"
+            "    }\n"
+            "    scheduler.Finish();\n"
+            "    write_back();\n"
+            "}\n"
+            "\n"
+            "namespace {\n",
+            "buffer download tail")
+        buf.write_text(text, encoding="utf-8")
+    print("uncharted sync coalesce applied")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="isolated GoW3 GPU source copy")
@@ -7036,6 +7495,8 @@ def main() -> None:
     patch_tiny_readback(args.root)
     patch_focus_centre(args.root)
     patch_shader_hle_default_return(args.root)
+    patch_uncharted_sync_trace(args.root)
+    patch_uncharted_coalesce(args.root)
 
 
 if __name__ == "__main__":
