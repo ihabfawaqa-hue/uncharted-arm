@@ -3,10 +3,22 @@
 // Modes:
 //   replay --src K.metal|--lib K.metallib --kernel NAME [bindings] --grid X[,Y[,Z]]
 //          [--tg X[,Y[,Z]]] [--warm N] [--iters N]
-//     bindings, in order (buffer index = position in list):
+//     bindings, in order (buffer index = next free index, or the value of a
+//     preceding --at N):
 //       --in FILE          shared buffer initialised from FILE
 //       --out FILE:BYTES   zeroed shared buffer, dumped to FILE after the run
 //       --u32 VALUE        4-byte constant (setBytes)
+//       --at N             the next binding uses buffer index N
+//       --init FILE        initial contents for the preceding --out (same size)
+//       --ptrs N:T0,T1,..  argument buffer at index N; slot k (8 bytes) holds
+//                          token Tk: rK = GPU address of the K-th --in/--out
+//                          (0-based), tWxH[@FILE] = new RGBA32Float 2D texture
+//                          (its gpuResourceID; with @FILE its raw texels are
+//                          dumped to FILE after the run), s = default sampler,
+//                          bare K = rK. Matches spirv-cross --msl
+//                          --msl-argument-buffers member ids (id(k) -> slot k).
+//                          Every --in/--out buffer and texture is made resident
+//                          with useResource so indirect access works.
 //     Prints device/compile info, CPU encode and GPU time p50/p95 over the
 //     measured iterations, and the CRC32 of every output buffer.
 //
@@ -187,10 +199,13 @@ int run_compare(const std::string& actual_path, const std::string& expected_path
 // ---------------------------------------------------------------- replay mode
 
 struct Binding {
-    enum Kind { In, Out, U32 } kind;
+    enum Kind { In, Out, U32, Ptrs } kind;
     std::string path;      // In / Out
     size_t bytes = 0;      // Out
     uint32_t value = 0;    // U32
+    struct Tok { char kind; long ord; long w, h; std::string path; };  // Ptrs slot token
+    std::vector<Tok> toks;
+    std::string init_path; // Out: optional initial contents
     NSUInteger index = 0;  // buffer index
     id<MTLBuffer> buf = nil;
 };
@@ -202,7 +217,8 @@ struct RunResult {
 
 // One command buffer, one compute encoder, one dispatch, wait for completion.
 RunResult run_once(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
-                   const std::vector<Binding>& binds, MTLSize grid, MTLSize tg) {
+                   const std::vector<Binding>& binds, const std::vector<id<MTLResource>>& resources,
+                   MTLSize grid, MTLSize tg) {
     RunResult r;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block double gpu_start = 0, gpu_end = 0;
@@ -221,6 +237,8 @@ RunResult run_once(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
             [enc setBuffer:b.buf offset:0 atIndex:b.index];
         }
     }
+    for (id<MTLResource> r : resources)  // pointers in argument buffers reach these indirectly
+        [enc useResource:r usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
     [enc endEncoding];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
@@ -252,6 +270,14 @@ int run_replay(int argc, char** argv) {
     MTLSize grid = MTLSizeMake(0, 0, 0), tg = MTLSizeMake(0, 0, 0);
     int warm = 10, iters = 100;
     std::vector<Binding> binds;
+    long pending_at = -1;     // set by --at (or --ptrs N:), consumed by the next binding
+    NSUInteger next_index = 0;
+    auto push_binding = [&](Binding b) {
+        b.index = pending_at >= 0 ? (NSUInteger)pending_at : next_index;
+        next_index = b.index + 1;
+        pending_at = -1;
+        binds.push_back(b);
+    };
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -266,8 +292,11 @@ int run_replay(int argc, char** argv) {
         else if (a == "--tg") { if (!parse_dims(next(), tg)) { fprintf(stderr, "bad --tg\n"); return 2; } }
         else if (a == "--warm") warm = atoi(next());
         else if (a == "--iters") iters = atoi(next());
-        else if (a == "--in") {
-            Binding b; b.kind = Binding::In; b.path = next(); binds.push_back(b);
+        else if (a == "--at") {
+            pending_at = (long)strtol(next(), nullptr, 10);
+            if (pending_at < 0) { fprintf(stderr, "--at wants N >= 0\n"); return 2; }
+        } else if (a == "--in") {
+            Binding b; b.kind = Binding::In; b.path = next(); push_binding(b);
         } else if (a == "--out") {
             std::string spec = next();
             size_t colon = spec.rfind(':');
@@ -275,9 +304,46 @@ int run_replay(int argc, char** argv) {
             Binding b; b.kind = Binding::Out; b.path = spec.substr(0, colon);
             b.bytes = (size_t)strtoull(spec.c_str() + colon + 1, nullptr, 10);
             if (b.bytes == 0) { fprintf(stderr, "--out BYTES must be > 0\n"); return 2; }
-            binds.push_back(b);
+            push_binding(b);
+        } else if (a == "--init") {
+            if (binds.empty() || binds.back().kind != Binding::Out) { fprintf(stderr, "--init must follow --out\n"); return 2; }
+            binds.back().init_path = next();
+        } else if (a == "--ptrs") {
+            std::string spec = next();
+            size_t colon = spec.find(':');
+            if (colon == std::string::npos || colon == 0) { fprintf(stderr, "--ptrs wants N:R0,R1,...\n"); return 2; }
+            Binding b; b.kind = Binding::Ptrs;
+            pending_at = (long)strtol(spec.c_str(), nullptr, 10);
+            const char* p = spec.c_str() + colon + 1;
+            for (;;) {
+                Binding::Tok t{'r', 0, 0, 0, ""};
+                char* end = nullptr;
+                if (*p == 's') { t.kind = 's'; end = (char*)p + 1; }
+                else if (*p == 't') {
+                    t.kind = 't';
+                    t.w = strtol(p + 1, &end, 10);
+                    if (*end != 'x') { fprintf(stderr, "--ptrs: texture token is tWxH\n"); return 2; }
+                    t.h = strtol(end + 1, &end, 10);
+                    if (t.w <= 0 || t.h <= 0) { fprintf(stderr, "--ptrs: bad texture size\n"); return 2; }
+                    if (*end == '@') {
+                        const char* q = end + 1;
+                        size_t n = strcspn(q, ",");
+                        t.path.assign(q, n);
+                        end = (char*)q + n;
+                    }
+                } else {
+                    if (*p == 'r') p++;
+                    t.ord = strtol(p, &end, 10);
+                    if (end == p || t.ord < 0) { fprintf(stderr, "--ptrs: bad resource ordinal\n"); return 2; }
+                }
+                b.toks.push_back(t);
+                if (*end == '\0') break;
+                if (*end != ',') { fprintf(stderr, "--ptrs: bad list\n"); return 2; }
+                p = end + 1;
+            }
+            push_binding(b);
         } else if (a == "--u32") {
-            Binding b; b.kind = Binding::U32; b.value = (uint32_t)strtoul(next(), nullptr, 0); binds.push_back(b);
+            Binding b; b.kind = Binding::U32; b.value = (uint32_t)strtoul(next(), nullptr, 0); push_binding(b);
         } else {
             fprintf(stderr, "unknown argument: %s\n", a.c_str());
             return usage();
@@ -319,10 +385,10 @@ int run_replay(int argc, char** argv) {
     }
 
     // Shared-storage buffers.
+    std::vector<id<MTLBuffer>> res_bufs;  // In/Out resources in list order (for --ptrs)
     for (size_t bi = 0; bi < binds.size(); bi++) {
         Binding& b = binds[bi];
-        b.index = bi;
-        if (b.kind == Binding::U32) continue;
+        if (b.kind == Binding::U32 || b.kind == Binding::Ptrs) continue;
         size_t bytes = 0;
         std::vector<uint8_t> data;
         if (b.kind == Binding::In) {
@@ -334,7 +400,65 @@ int run_replay(int argc, char** argv) {
         b.buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!b.buf) { fprintf(stderr, "buffer alloc failed (%zu bytes)\n", bytes); return 2; }
         if (b.kind == Binding::In) memcpy(b.buf.contents, data.data(), bytes);
-        else memset(b.buf.contents, 0, bytes);
+        else if (!b.init_path.empty()) {
+            std::vector<uint8_t> init;
+            if (!read_file(b.init_path, init) || init.size() != bytes) {
+                fprintf(stderr, "--init %s: size must be %zu bytes\n", b.init_path.c_str(), bytes);
+                return 2;
+            }
+            memcpy(b.buf.contents, init.data(), bytes);
+        } else memset(b.buf.contents, 0, bytes);
+        res_bufs.push_back(b.buf);
+    }
+
+    struct TexDump { id<MTLTexture> tex; std::string path; long w, h; };
+    std::vector<TexDump> tex_dumps;
+    // Every resident object (buffers and textures) for useResource.
+    std::vector<id<MTLResource>> resources;
+    for (id<MTLBuffer> rb : res_bufs) resources.push_back(rb);
+
+    // Argument buffers: slot k is built from token k (see --ptrs).
+    for (Binding& b : binds) {
+        if (b.kind != Binding::Ptrs) continue;
+        size_t bytes = 8 * b.toks.size();
+        b.buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!b.buf) { fprintf(stderr, "buffer alloc failed (%zu bytes)\n", bytes); return 2; }
+        uint64_t* slots = (uint64_t*)b.buf.contents;
+        for (size_t k = 0; k < b.toks.size(); k++) {
+            const Binding::Tok& t = b.toks[k];
+            if (t.kind == 'r') {
+                if (t.ord >= (long)res_bufs.size()) {
+                    fprintf(stderr, "--ptrs: resource ordinal %ld out of range (have %zu)\n", t.ord, res_bufs.size());
+                    return 2;
+                }
+                slots[k] = (uint64_t)res_bufs[t.ord].gpuAddress;
+            } else if (t.kind == 't') {
+                MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                                              width:(NSUInteger)t.w
+                                                                                             height:(NSUInteger)t.h
+                                                                                          mipmapped:NO];
+                td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                td.storageMode = MTLStorageModeShared;
+                id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+                if (!tex) { fprintf(stderr, "texture alloc failed\n"); return 2; }
+                // Deterministic in-range contents: small non-negative floats.
+                std::vector<float> px((size_t)t.w * t.h * 4);
+                for (size_t q = 0; q < px.size(); q++) px[q] = (float)((q * 2654435761u) % 997) / 997.0f;
+                [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)t.w, (NSUInteger)t.h)
+                       mipmapLevel:0 withBytes:px.data() bytesPerRow:(NSUInteger)t.w * 16];
+                resources.push_back(tex);
+                if (!t.path.empty()) tex_dumps.push_back(TexDump{tex, t.path, t.w, t.h});
+                slots[k] = (uint64_t)tex.gpuResourceID._impl;
+            } else {  // 's'
+                MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+                sd.minFilter = MTLSamplerMinMagFilterNearest;
+                sd.magFilter = MTLSamplerMinMagFilterNearest;
+                id<MTLSamplerState> samp = [dev newSamplerStateWithDescriptor:sd];
+                if (!samp) { fprintf(stderr, "sampler alloc failed\n"); return 2; }
+                slots[k] = (uint64_t)samp.gpuResourceID._impl;
+            }
+        }
+        printf("PTRS index=%lu slots=%zu\n", (unsigned long)b.index, b.toks.size());
     }
 
     printf("DEVICE name=\"%s\" queue=1 compile_ms=%.3f kernel=%s grid=%lux%lux%lu tg=%lux%lux%lu\n",
@@ -343,11 +467,11 @@ int run_replay(int argc, char** argv) {
            (unsigned long)tg.width, (unsigned long)tg.height, (unsigned long)tg.depth);
 
     for (int i = 0; i < warm; i++) {
-        if (!run_once(queue, pso, binds, grid, tg).ok) return 1;
+        if (!run_once(queue, pso, binds, resources, grid, tg).ok) return 1;
     }
     std::vector<double> cpu, gpu, wall;
     for (int i = 0; i < iters; i++) {
-        RunResult r = run_once(queue, pso, binds, grid, tg);
+        RunResult r = run_once(queue, pso, binds, resources, grid, tg);
         if (!r.ok) return 1;
         cpu.push_back(r.cpu_encode_ms);
         gpu.push_back(r.gpu_ms);
@@ -364,6 +488,14 @@ int run_replay(int argc, char** argv) {
 
     // Dump outputs (last measured iteration; GPU work has completed).
     int rc = 0;
+    for (const TexDump& d : tex_dumps) {
+        size_t bytes = (size_t)d.w * d.h * 16;
+        std::vector<uint8_t> px(bytes);
+        [d.tex getBytes:px.data() bytesPerRow:(NSUInteger)d.w * 16
+             fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)d.w, (NSUInteger)d.h) mipmapLevel:0];
+        if (!write_file(d.path, px.data(), bytes)) { fprintf(stderr, "cannot write %s\n", d.path.c_str()); rc = 2; }
+        printf("CRC32 %s 0x%08x bytes=%zu\n", d.path.c_str(), crc32_bytes(px.data(), bytes), bytes);
+    }
     for (const Binding& b : binds) {
         if (b.kind != Binding::Out) continue;
         const uint8_t* p = (const uint8_t*)b.buf.contents;
