@@ -3762,6 +3762,112 @@ def patch_qos_upgrade(root: Path) -> None:
     print(f"qos upgrade checked ({pad.name})")
 
 
+def patch_u2_keyboard_movement(pad: Path) -> None:
+    """Map WASD to analog movement and reserve the arrows for digital D-pad input."""
+    source = pad.read_text(encoding="utf-8")
+    original = source
+    old = """  // --- Directional / Left Stick ---
+  case 126: // Up Arrow
+  case 13:  // W
+    g_key_up = isDown ? 1 : 0;
+    break;
+  case 125: // Down Arrow
+  case 1:   // S
+    g_key_down = isDown ? 1 : 0;
+    break;
+  case 123: // Left Arrow
+  case 0:   // A
+    g_key_left = isDown ? 1 : 0;
+    break;
+  case 124: // Right Arrow
+  case 2:   // D
+    g_key_right = isDown ? 1 : 0;
+    break;
+"""
+    new = """  // Arrow keys send D-pad buttons only.
+  case 126: // Up Arrow
+    btn = ORBIS_PAD_BUTTON_UP;
+    break;
+  case 125: // Down Arrow
+    btn = ORBIS_PAD_BUTTON_DOWN;
+    break;
+  case 123: // Left Arrow
+    btn = ORBIS_PAD_BUTTON_LEFT;
+    break;
+  case 124: // Right Arrow
+    btn = ORBIS_PAD_BUTTON_RIGHT;
+    break;
+
+  // --- Left Stick ---
+  case 13: // W
+    g_key_up = isDown;
+    break;
+  case 1: // S
+    g_key_down = isDown;
+    break;
+  case 0: // A
+    g_key_left = isDown;
+    break;
+  case 2: // D
+    g_key_right = isDown;
+    break;
+"""
+    start = "  // Update digital D-pad button states\n"
+    end = "  if (btn != 0) {\n"
+    if new not in source:
+        if source.count(old) != 1 or source.count(start) != 1:
+            raise SystemExit(f"U2 keyboard mapping anchors not found in {pad}")
+        first = source.index(start)
+        last = source.find(end, first)
+        if last == -1:
+            raise SystemExit(f"U2 keyboard button update not found in {pad}")
+        source = (source[:first] + source[last:]).replace(old, new, 1)
+    stick = """      float stickX = gp.leftThumbstick.xAxis.value;
+      float stickY = gp.leftThumbstick.yAxis.value;
+      lx = (uint8_t)((stickX + 1.0f) * 127.5f);
+      ly = (uint8_t)((-stickY + 1.0f) * 127.5f);
+"""
+    stick_merge = """      // Active keyboard movement owns the left stick even with a controller connected.
+      if (lx == 128 && ly == 128) {
+        float stickX = gp.leftThumbstick.xAxis.value;
+        float stickY = gp.leftThumbstick.yAxis.value;
+        lx = (uint8_t)((stickX + 1.0f) * 127.5f);
+        ly = (uint8_t)((-stickY + 1.0f) * 127.5f);
+      }
+"""
+    if stick_merge not in source:
+        if source.count(stick) != 1:
+            raise SystemExit(f"U2 controller stick anchor not found in {pad}")
+        source = source.replace(stick, stick_merge, 1)
+    if source != original:
+        pad.write_text(source, encoding="utf-8")
+
+
+def patch_uma_guest_base_loader(path: Path) -> None:
+    """Publish the guest mapping base to the GPU library (gow3gpu_set_guest_host_base, optional).
+
+    Used by GOW3_UMA_ALIAS=1 in the GPU library (patch_uma_alias): arena memory is imported from
+    mem_base + guest address. The export is resolved with dlsym, so GPU builds without it still load.
+    """
+    source = path.read_text(encoding="utf-8")
+    if 'gow3gpu_set_guest_host_base' in source:
+        return
+    anchor = "  if (ps4_gow3gpu_install_runtime_apis(ctx, set_memory_api, set_host_api,"
+    if source.count(anchor) != 1:
+        raise SystemExit(f"patch_uma_guest_base_loader: anchor not unique in {path}")
+    block = (
+        "  /* gow3 UMA alias: publish the guest mapping (guest A lives at mem_base + A). */\n"
+        "  {\n"
+        "    typedef int (*SetGuestHostBaseFn)(void *base, uint64_t size);\n"
+        "    SetGuestHostBaseFn set_guest_host_base =\n"
+        "        (SetGuestHostBaseFn)dlsym(g_candidate_library, \"gow3gpu_set_guest_host_base\");\n"
+        "    if (set_guest_host_base && ctx->mem_base)\n"
+        "      set_guest_host_base(ctx->mem_base, (uint64_t)ctx->mem_size);\n"
+        "  }\n"
+    )
+    path.write_text(source.replace(anchor, block + anchor, 1), encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", choices=("u1", "u2", "u3"), default="u1",
@@ -3775,6 +3881,7 @@ def main() -> None:
         parser.error("output dimensions must be in the range 640..7680 by 480..7680")
     patch_main(args.root / "main.c", args.game_dir)
     patch_gpu_loader(args.root / "runtime/core/gow3gpu_runtime_loader.c", args.width, args.height)
+    patch_uma_guest_base_loader(args.root / "runtime/core/gow3gpu_runtime_loader.c")
     patch_gnm_driver(args.root / "runtime/modules/libSceGnmDriver/ps4_gnmdriver.c")
     patch_gnm_submit_trace(args.root / "runtime/modules/libSceGnmDriver/ps4_gnmdriver.c")
     patch_gnm_eop_event_data(args.root / "runtime/modules/libSceGnmDriver/ps4_gnmdriver.c")
@@ -3789,6 +3896,8 @@ def main() -> None:
         if not patch_eop_tick_wait(args.root, required=False):
             patch_frame_begin_eop_wait(args.root)
     patch_pad_read_trace(args.root / "runtime/modules/libScePad/ps4_pad.m")
+    if args.game == "u2":
+        patch_u2_keyboard_movement(args.root / "runtime/modules/libScePad/ps4_pad.m")
     if args.game == "u1":
         patch_job_idle_sleep(args.root)
     else:

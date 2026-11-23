@@ -1,0 +1,749 @@
+FULL-STACK PERFORMANCE ENGINEERING AUDIT · READ-ONLY CODE & TRACE ANALYSIS
+Uncharted 2: Among Thieves (PS4 ARM64 Port) — Path to 60
+FPS
+Target: big2-ps4_Shipping.elf at 2560×1440 output · shadPS4 Vulkan Renderer on KosmicKrisp (Metal) · Fanless Apple M2
+MacBook Air
+Audit Date: 2026-11-23 | Repo: uncharted-arm (HEAD + patched out/u1-translation/gow3gpu-source) | Reference Diff: In-repo PC port (gpu/
+shadps4/); external gow3-arm64-runtime-int outside sandbox
+CURRENT CARRIAGE RATE
+22–35 fps
+28.6–45.5 ms/frame; DrawRec
+blocked ~63% (GPU ~46% active)
+NO-READBACK CEILING
+~46 fps
+21.7 ms/frame at ~61% GPU active
+(~13.2 ms pure GPU work)
+TOP SINGLE STALL (MEASURED)
+19.72 ms
+1×1 R32F RT 0x103a810000 Finish
+(5,399 calls in texdl-on)
+REALISTIC ACHIEVABLE CEILING
+48–58 / 30–38
+48–58 fps carriage/indoor; 30–38 fps
+heavy snow/fire (M2 Air)
+Executive Verdict: Is 60 FPS Reachable on a Fanless M2 MacBook Air with This Renderer Structure?
+Short answer: Conditionally reachable (~50–60 fps) in medium scenes (carriage, menus, interiors) at 1080p internal → 1440p upscaled
+output; NOT reachable (ceiling ~30–38 fps) in heavy scenes (snow wreckage / fire / combat) on a fanless M2 Air with the current
+KosmicKrisp + shadPS4 architecture.
+Why: In the carriage scene, removing every CPU-side readback wait reaches ~46 fps (21.7 ms/frame) with the GPU 61% active (~13.2 ms
+of actual Metal GPU work/frame) and ~8.5 ms of residual CPU/submission/driver bubbles. Eliminating the 3 synchronous readback families
+simultaneously (breaking wait conservation), fixing GetDenseArena's O(N) double linear scan + heap allocation (11–14% of DrawRec),
+removing ProcessCompute's per-packet draw-pipe drains, disabling VSync FIFO snapping, and tightening Apple Silicon TBDR load/store +
+eAllCommands barriers can bring carriage frame time down to ~16.5–19.0 ms (52–60 fps). However, in the snow/fire wreckage scene
+(currently 8.9–12.2 fps at 50.5% GPU active in wreckage-metal.xml), raw Metal GPU work alone is ~41–55 ms/frame; even at 100% GPU
+utilization without thermal throttling, that scene cannot hit 16.67 ms at 1080p internal without resolution scaling (e.g., 720p/810p + FSR1/
+TAA) or major TBDR/shader reductions.
+Carriage Scene Frame-Time Decomposition: Baseline vs. No-Wait Diagnostic vs. Target 60 FPS Budget (ms/frame)
+60 FPS (16.67 ms)
+Baseline (~30 fps)
+33.3 ms · GPU 46% No-Wait Diag (~46 fps)
+21.7 ms · GPU 61% Post-Fix Target (55-60)
+~16.8 ms · GPU ~72% 1x1 RT (~13ms) Active Metal GPU (~13.2 ms) Mig/SC DrawRec+GPU (11.4)
+SmallRB Arena/CPU Sync/FIFO
+TBDR-Tuned GPU (~11.1 ms) Pipelined (5.7)
+0 ms 10 ms 20 ms 30 ms 40 ms
+Note: Wait times in Baseline overlap across EOP sites (wait conservation); removing any single Finish shifts blocked time to the next Finish.
+1. Deep Root-Cause Diagnosis: Why Single-Wait Removal & UMA Aliasing Failed
+Empirical Smoking Gun #1 — Wait Conservation Across 4 Synchronous Finish Families
+In out/u1-translation/gow3gpu-source/gpu/shadps4/video_core/amdgpu/liverpool.cpp:334-340, every PM4 EVENT_WRITE_EOP invokes
+ProcessDownloadImages() AND ReadBackSmallWrittenBuffers() synchronously on DrawRec. Across ~50 EOP events/flip, four
+independent Scheduler::Finish() sites sit in series: (1) 1×1 R32F RT at 0x103a810000 (19.72 ms avg across 5,399 calls in /tmp/uncharted-
+arm-texdl-on/launch.log), (2) ReadBackSmallWrittenBuffers (~162 calls/5s in uma-off-1..3), (3) dense-arena migration double-Finish
+(buffer_cache.cpp:1326, 1361), and (4) GPU-written scalar copies (0.22/flip). Because the GPU queue holds ~15–20 ms of in-flight Metal
+work, removing any one wait simply lets the next Finish() absorb the exact same queue drain. Only removing all synchronous drains
+simultaneously unlocks GPU overlap.
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 1
+Empirical Smoking Gun #2 — Why GOW3_UMA_ALIAS=1 Was Slower (5 Code & Log-Verified Causes)
+Parsed from /tmp/uncharted-arm-uma-{off,on}-{1,2,3}/launch.log (off mean 28.67 fps vs. on mean 28.39 fps; earlier A/B ~24 vs. 30 fps)
+and /tmp/uncharted-arm-trace-on/launch.log:
+1. 78.7% of UMA tick waits have lag=0 (degenerating into a full Finish): In trace-on/launch.log, 11,787 of 14,984 [uma-dl] events had
+lag=0 and 11,788 blocked for 26,200.1 ms total. Because ObtainBuffer tags uma_write_ticks with scheduler.CurrentTick()
+(buffer_cache.cpp:940-943) and no flush occurs before EOP, scheduler.Wait(wait_tick) hits if (tick >= work_semaphore.CurrentTick())
+Flush(info) (vk_scheduler.cpp:572-575) — a full queue drain!
+2. Page write-protection & SIGSEGV faults were NEVER disabled: SynchronizeMemory (buffer_cache.cpp:1512-1523) still executes
+memory_tracker->ForEachUploadRange(...) on UMA-aliased arenas, keeping mprotect(PROT_READ) and ~1,143 SIGSEGV write faults/
+s active every frame even though UploadCopies is skipped!
+3. Migration STILL calls scheduler.Finish() TWICE: GetDenseArena (buffer_cache.cpp:1326, 1361) executes both migration Finish()
+barriers even when old and new arenas are both IsUmaAliased() and zero bytes are copied (line 1339).
+4. 1,225–1,504 separate VkDeviceMemory host imports + stderr flushes: Logs confirm 1,308–1,504 [uc-uma] arena aliased calls per run,
+each invoking vkAllocateMemory(VkImportMemoryHostPointerInfoEXT), fprintf + fflush(stderr) (buffer_cache.cpp:1255-1258), and
+fragmenting Metal residency tracking across 1,300+ separate MTLBuffer objects.
+5. Interval-tree heap churn on every bind & download: Every GPU-written bind mutates boost::icl::interval_map uma_write_ticks
+(buffer_cache.cpp:941) and every download allocates two temporary boost::icl::interval_set trees in UmaCoveredTick
+(buffer_cache.cpp:609-626).
+2. Ranked Issue Catalog (All 24 Bottlenecks Across 8 Subsystems)
+Every issue below is ranked by estimated frame-time / serialization impact on the U2 carriage and wreckage scenes. Badges denote evidence
+grade: Code Verified, Log Measured, or Hypothesis.
+A. Frame Pipelining, GPU-to-CPU Readbacks, Scheduler & EOP Synchronization
+#1 · 1×1 R32Sfloat Autofocus RT Synchronous Finish (0x103a810000) ~13–20 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: texture_cache/texture_cache.cpp:395, 1261-1305; amdgpu/liverpool.cpp:336
+Mechanism: U2 renders crosshair depth into a 1×1 R32Sfloat target at 0x103a810000. UnchartedTinyReadback() queues it into download_images on
+every RT bind; at the next EOP, ProcessDownloadImages() calls a full scheduler.Finish() (measured 19.72 ms avg across 5,399 calls in /tmp/uncharted-
+arm-texdl-on/launch.log). Because PS4 hardware pipelines GPU frames 1–2 frames ahead, consuming autofocus depth 1 frame late is imperceptible.
+Cheap Confirmation: Run with UNCHARTED_TINY_STALE=1 combined
+with async small buffer readback (Experiment 1) and verify [texdl] wait
+drops to 0 ms.
+Fix & Risk: Enable UNCHARTED_TINY_STALE=1 by default for U2
+(already implemented at texture_cache.cpp:200, 354-386), landing
+completed copies on subsequent EOPs without blocking. Risk: Low (1-
+frame autofocus latency matches real PS4).
+#2 · ReadBackSmallWrittenBuffers Synchronous EOP Drain (<= 64 B Compute
+Outputs)
+~5.6 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: renderer_vulkan/vk_rasterizer.cpp:4587-4605; buffer_cache/buffer_cache.cpp:319, 771; amdgpu/liverpool.cpp:338
+Mechanism: Compute shaders writing buffers <= 64 B (exposure/brightness/visibility) are queued via NoteSmallWrittenBuffers and synchronously
+downloaded at EOP via ReadMemory() (widening to a 512 KB window at buffer_cache.cpp:312-319!) → DownloadMemory() → scheduler.Finish(). Logs
+show ~162 drains/5s on DrawRec plus ~60–80 drains/5s on NdJobWorkerThread 1..5. In the in-repo PC port (gpu/shadps4/video_core/
+renderer_vulkan/vk_rasterizer.cpp:2078-2108), BB_READBACK_SMALL_DEFER=1 with BB_READBACK_SMALL_GATE=0 (ungated landing) boosted
+U3 from 27→60 fps (gated capped at 46 fps).
+Cheap Confirmation: Test UNCHARTED_ASYNC_SMALL_READBACK=1
+(already in buffer_cache.cpp:444-500) with an ungated option alongside
+UNCHARTED_TINY_STALE=1.
+Fix & Risk: Enable DeferGuestCopy with exact dirty spans and compare
+gated vs. ungated EOP label publication (matching PC port default
+BB_READBACK_SMALL_GATE=0). Risk: Medium (verify no 1-frame
+brightness/weapon flicker in ungated mode).
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 2
+#3 · BufferCache::GetDenseArena O(N) Double Linear Scan + Heap Allocation
+~2.5–4.0 MS/FLIP
+Per Bind
+CODE VERIFIED
+LOG MEASURED
+Location: buffer_cache/buffer_cache.cpp:1196-1220 (unpatched); scripts/arm64/patch_gow3_gpu.py:9270 (written, default OFF
+& unapplied)
+Mechanism: KosmicKrisp lacks sparseResidencyBuffer (vk_instance.cpp:277-285), so every ObtainBuffer/ReadMemory/DownloadMemory calls
+GetDenseArena. On every call, lines 1201-1215 allocate a std::vector<DenseArena*> selected and linearly scan ALL dense_arenas (up to ~1,300+
+arenas!) twice (changed=true forces a second pass with std::ranges::find). This accounts for 11–14% of DrawRec self time!
+Cheap Confirmation: Apply patch_dense_arena_fast and A/B
+UNCHARTED_DENSE_ARENA_FAST=1 while sampling DrawRec CPU
+time.
+Fix & Risk: Apply and default-ON patch_dense_arena_fast (O(1) last-hit
+hint + O(log N) std::map), or better, a flat 256 KB/1 MB block-to-arena
+direct lookup table (O(1), zero tree pointer chasing). Risk: Very Low (pure
+lookup acceleration).
+#4 · Dense-Arena Migration Double Scheduler::Finish() Stalls ~1.0–7.0 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: buffer_cache/buffer_cache.cpp:1326, 1361; renderer_vulkan/vk_rasterizer.cpp:3113-3130
+Mechanism: Whenever a new buffer range overlaps/extends an existing dense arena, GetDenseArena executes two full scheduler.Finish() drains
+(before copying old→new, and after UpdateDenseBdaPageTable). In V's launch.log:15567, the first migration Finish alone blocked for 1.00 s per 5 s
+window (20 migrations = 50 ms each!). Moreover, both Finish() calls execute even under GOW3_UMA_ALIAS=1 where zero copy occurs, and each
+migration restarts BindResources() (UNCHARTED_DENSE_PREBIND).
+Cheap Confirmation: Enable UNCHARTED_TRACE_DENSE_ARENA=1
+to log migration frequency and address ranges in carriage/wreckage.
+Fix & Risk: (1) Pre-allocate/align dense arenas to coarser chunks (e.g.,
+16–64 MB aligned blocks) to eliminate 90%+ of migrations; (2) replace
+both Finish() calls with in-order Vulkan pipeline barriers
+(UNCHARTED_DENSE_MIGRATION_QUEUE=1) + deferred retirement
+(already uses scheduler.DeferOperation at line 1380!). Risk: Low–
+Medium.
+#5 · Unconditional STORE_OP_STORE & LOAD_OP_LOAD Defeating Apple
+Silicon TBDR
+~2.0–4.5 MS GPU
+CODE VERIFIED
+GAIN HYPOTHESIS
+Location: renderer_vulkan/vk_scheduler.cpp:98-125
+Mechanism: Scheduler::BeginRendering() hardcodes storeOp = vk::AttachmentStoreOp::eStore on every color, depth, and stencil attachment, and uses
+loadOp = eLoad whenever not explicitly cleared. On Apple Silicon's Tile-Based Deferred Renderer (TBDR), storing transient depth/stencil/MSAA/G-
+buffer attachments to unified RAM and reloading them on pass splits burns huge memory bandwidth (~100 GB/s M2 cap) and stalls tile memory.
+Cheap Confirmation: Capture Metal System Trace (xctrace) and inspect
+MTLStoreActionStore vs DontCare and bandwidth counters on depth/
+stencil passes; also check GOW3_PERF_DIAG=1 Pass end: ... resumed
+counts.
+Fix & Risk: Track attachment discard/clear-next hints (e.g., transient
+depth/stencil or resolved MSAA color) to emit eDontCare where safe, and
+eliminate mid-pass splits (Issue #9) that force reload/store cycles. Risk:
+Medium (must not discard attachments read by later passes).
+#6 · Scalar-Copy HLE Synchronous Finish (0.22/flip) + Forced DrainDrawPipe()
+on All 28.9 Calls/Flip
+~3.3–4.5 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: renderer_vulkan/vk_shader_hle.cpp:272-366; scripts/arm64/run.sh:121; patch_gow3_gpu.py:7147-7225
+Mechanism: Compute shaders 0x2d215c3b (1 dw/wg) and 0x6a6422a9 (64 dw/wg) run 28.9×/flip on the CPU. Only 0.22/flip have a GPU-written source
+(mesh raycaster gather 0xc92150ba, ~6 ticks earlier), yet each triggers a full ReadMemory() 512 KB Finish (~3.3 ms/flip; 20.3 ms spike seen in
+scopyT1/launch.log). Additionally, run.sh:121 enables UNCHARTED_SCALAR_COPY_ORDERED=1 by default for U2, forcing DrainDrawPipe() on
+every scalar copy (~29 pipeline drains/flip!).
+Cheap Confirmation: Compare UNCHARTED_SCOPY_FAST=1 +
+UNCHARTED_TRACE_SCOPY=1; measure Stage A drain % from
+DispatchDirect under GOW3_FRAME_STATS=1.
+Fix & Risk: (1) Enable UNCHARTED_SCOPY_FAST=1 (exact range
+download/invalidation instead of 512 KB window); (2) for GPU-written
+sources (0xc92150ba), use DeferGuestCopy / GPU vkCmdCopyBuffer +
+async landing instead of synchronous Finish(); (3) drain DrawPipe only
+when a subsequent SRT overlaps a pending scalar-copy destination. Risk:
+Medium (verify no white-material flash regression).
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 3
+#7 · Broken GOW3_UMA_ALIAS=1 Implementation (Lag-0 Waits, Active Page
+Faults, Fragmented Imports)
+~2.0–5.0 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: buffer_cache/buffer_cache.cpp:609-715, 1164-1370, 1512-1523; buffer_cache/buffer.cpp:150-220
+Mechanism: As detailed in Section 1, GOW3_UMA_ALIAS=1 regressed (~28.39 vs. 28.67 fps in 3×3 A/B; 78.7% of downloads blocked at lag=0)
+because it: (a) still runs memory_tracker write-protection/SIGSEGV faults, (b) still does 2× migration Finish(), (c) imports 1,300+ tiny arenas with
+fflush(stderr), and (d) builds heap boost::icl sets per download.
+Cheap Confirmation: Check [uc-uma] arena aliased count (1,308–1,504)
+and [uma-dl] lag=0 ratio (78.7%) in trace-on/launch.log.
+Fix & Risk: Don't import 1,300 micro-arenas: import large coarse guest
+heap regions (e.g. 64–256 MB aligned spans, <32 total VkDeviceMemory
+imports), skip buffer-only mprotect write-tracking, skip migration Finish(),
+and pair with async/deferred EOP readbacks so lag=0 waits disappear.
+Risk: High (live-memory hazard if CPU overwrites constants before GPU
+reads — keep ConstantRing snapshots for small read-only uniforms!).
+#8 · Liverpool::ProcessCompute Per-Packet DrainDrawPipe(ReasonCompute) &
+Per-Submit Drains
+~1.5–3.0 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: amdgpu/liverpool.cpp:218-219, 850; scripts/arm64/patch_gow3_gpu.py:7725
+Mechanism: Line 850 of liverpool.cpp unconditionally calls rasterizer->DrainDrawPipe(ReasonCompute) on every single PM4 packet in an async
+compute buffer (including Nop, padding, AcquireMem, and SetShReg!). Handoff T measured compute waits at 12–17% of Stage A wall time.
+Additionally, Liverpool::Process (line 218) drains the entire draw pipe and waits for all deferred signals at the end of every submission.
+Cheap Confirmation: Run GOW3_FRAME_STATS=1 and read Draw pipe:
+... drains by reason/s: compute=...; A/B
+UNCHARTED_COMPUTE_PACKET_DRAIN=1.
+Fix & Risk: Enable UNCHARTED_COMPUTE_PACKET_DRAIN=1 by
+default (skips drains on Nop/padding/private SetShReg) and extend
+pipelining to compute dispatches via RunInOrder so Stage A never stalls
+waiting for Stage B on async compute setup. Risk: Low.
+#9 · Global eAllCommands Barriers & Render-Pass Splitting in
+Runtime::FlushBarriers()
+~1.5–3.5 MS GPU
+CODE VERIFIED
+GAIN HYPOTHESIS
+Location: renderer_vulkan/vk_runtime.cpp:104-106, 912-945; vk_rasterizer.cpp:3655-3672; vk_scheduler.cpp:760
+Mechanism: Runtime::memory_barrier hardcodes dstStageMask = eAllCommands and dstAccessMask = eMemoryRead | eMemoryWrite. Every
+FlushBarriers() calls scheduler.EndRendering() (splitting the Metal MTLRenderCommandEncoder and triggering TBDR store+reload!) and emits a full
+GPU pipeline bubble. Similarly, BindTextures() transitions every sampled texture with dstStageMask = eAllCommands, and SubmitExecution() sets
+wait_stage_masks.fill(eAllCommands).
+Cheap Confirmation: Enable GOW3_PERF_DIAG=1 to print Pass end: ...
+of which the same pass resumed N, and count Metal render encoders/
+frame in xctrace.
+Fix & Risk: Narrow BindTextures transitions to eFragmentShader|
+eVertexShader (or eComputeShader for compute); narrow
+memory_barrier.dstStageMask to actual consumer stages; avoid calling
+FlushBarriers() for read-after-read or non-overlapping buffer accesses.
+Risk: Medium (missing a hazard can cause flicker).
+#10 · SIGSEGV Write-Fault Handler & 16 KB Page Re-Protection Thrashing ~1.5–2.5 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: page_manager.cpp:74-155, 160-240; vk_rasterizer.cpp:4546-4562; buffer_cache.cpp:292-300
+Mechanism: macOS lacks Linux userfaultfd, so shadPS4 uses mprotect(PROT_READ) + SIGSEGV at 16 KB host page granularity. Every guest write to
+a tracked buffer traps into the kernel, enters GuestFaultSignalHandler → OnWriteFault → InvalidateMemory, which unconditionally calls
+DrainDrawPipe(), increments guest_write_generation (invalidating constant-ring dedup!), and calls mprotect(PROT_READ|PROT_WRITE). Measured at
+~1,143 write faults/s (~76 drains/s) and 10.7% of a worker's CPU samples. Also suffers occasional 1,000-fault repeat loops (page_manager.cpp:138).
+Cheap Confirmation: Check GOW3_FRAME_STATS=1 write-fault count
+and DrainDrawPipe share from InvalidateMemory; check sample on
+worker threads.
+Fix & Risk: (1) Under fixed UMA aliasing (Issue #7), stop write-protecting
+buffer-only pages entirely (keep tracking only for textures); (2) even
+without UMA, skip DrainDrawPipe() in InvalidateMemory() when the
+faulting address does not overlap pending_writes or GPU-modified
+ranges. Risk: Medium.
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 4
+#11 · Swapchain: VSync on (Fifo) + GOW3_FRAMES_AHEAD=1 Frame-Pacing
+0–16.6 MS SNAP
+Quantization
+CODE VERIFIED
+LOG MEASURED
+Location: renderer_vulkan/vk_swapchain.cpp:225-234; renderer_vulkan/vk_presenter.cpp:569-586
+Mechanism: Every /tmp/uncharted-arm-*/launch.log prints Swapchain: VSync on (Fifo). On a 60 Hz M2 Air display, VK_PRESENT_MODE_FIFO_KHR
+quantizes any frame over 16.67 ms to 33.33 ms (30 fps) or 50.0 ms (20 fps). Compounding this, PrepareFrame enforces GOW3_FRAMES_AHEAD=1
+(vk_presenter.cpp:575-586), blocking on draw_scheduler.Wait(tick) so at most 1 guest frame is in flight — leaving zero buffer to absorb frame-time
+variance once readback stalls are removed.
+Cheap Confirmation: Once Experiment 1 removes readback stalls, A/B
+VSync off (Mailbox/Immediate) + GOW3_FRAMES_AHEAD=2 (previously
+tested neutral ONLY because readback Finishes already serialized frames
+to 0-ahead!).
+Fix & Risk: Switch default to Mailbox (tear-free, non-quantizing) or
+Immediate during 60 fps tuning, and raise GOW3_FRAMES_AHEAD=2
+once readbacks are async. Risk: Very Low (+1 frame input latency at 2
+ahead).
+#12 · memmove / CopySparseMemory Overhead in Widened 512 KB Readbacks
+& Constant Ring
+~1.5–2.5 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: buffer_cache/buffer_cache.cpp:312-320; vk_rasterizer.cpp:745-845
+Mechanism: memmove in readbacks accounts for ~9% of DrawRec samples. BufferCache::ReadMemory() widens every small readback (even 4–64 B!)
+to a 512 KB window (WindowSize = 512_KB), copying unrelated GPU-modified islands into staging and back via TryWriteBacking. Meanwhile,
+CollectRingBindings copies small read-only buffers into ConstantRing on Stage A and invalidates its dedup cache on every guest_write_generation
+bump.
+Cheap Confirmation: Enable GOW3_SPEC_STATS=1 and
+GOW3_BUFFER_STATS=1 to measure MB/s copied in readbacks and
+constant ring dedup hit rate.
+Fix & Risk: Use exact-range readbacks for small EOP/scalar-copy
+downloads (via DeferGuestCopy / DownloadGuestRange) instead of 512
+KB widening; eliminate unnecessary guest_write_generation bumps. Risk:
+Low.
+B. Shaders, Pipelines, Descriptors & KosmicKrisp / Metal Specifics
+#13 · Per-Draw vkCmdPushDescriptorSetKHR + setVertexInputEXT
+Serialization Overhead
+~1.0–2.0 MS/FLIP
+CODE VERIFIED
+GAIN HYPOTHESIS
+Location: renderer_vulkan/vk_pipeline_common.cpp:26-72; vk_rasterizer.cpp:3135-3168
+Mechanism: Every draw call serializes all vk::WriteDescriptorSet, DescriptorBufferInfo, DescriptorImageInfo, and dynamic vertex binding/attribute arrays
+into RecordChunk, then replays pushConstants, pushDescriptorSetKHR, and setVertexInputEXT on VkRecorder. On KosmicKrisp/Metal,
+pushDescriptorSetKHR allocates/updates internal Metal argument-buffer entries per draw, and setVertexInputEXT forces dynamic vertex descriptor
+patching.
+Cheap Confirmation: Profile gow3:VkRecorder in Instruments Time Profiler
+to measure % spent inside KosmicKrisp's kk_CmdPushDescriptorSetKHR
+and kk_CmdSetVertexInputEXT.
+Fix & Risk: Deduplicate identical consecutive descriptor sets and vertex
+input layouts on Stage B before recording (skip redundant
+setVertexInputEXT / pushDescriptorSetKHR when hash matches previous
+draw in same command buffer). Risk: Low–Medium.
+#14 · Submit Fragmentation & KosmicKrisp IOSurfaceSharedEvent Round-Trip
+Multiplication
+~0.8–1.8 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: renderer_vulkan/vk_scheduler.cpp:695-875; vk_semaphore.cpp:66-100
+Mechanism: Each SubmitExecution() locks submit_mutex, calls EndRendering(), SyncRecording() (blocking DrawRec on VkRecorder),
+WaitHostCopies(), submits a Metal command buffer (~157 µs sync / 67–76 µs pipelined per UMA_ZERO_COPY_DESIGN.md), calls an extra
+work_semaphore.Refresh() ioctl, and calls dynamic_state.Invalidate() (re-emitting all dynamic state). With 4–6+ submits/flip (each Finish +
+PrepareFrame + Present + OnSubmit), driver/kernel overhead multiplies.
+Cheap Confirmation: Run GOW3_SUBMIT_TRACE=1 for 10 s to print
+exact submits/flip and top call stacks.
+Fix & Risk: Eliminating the 3 Finish families (Issues #1, #2, #4)
+automatically collapses submits/flip from ~5–8 down to ~1–2 (one draw
+submit + one present submit); remove redundant
+work_semaphore.Refresh() immediately after submit() (the GPU hasn't
+finished yet!). Risk: Very Low.
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 5
+#15 · Presenter Offscreen Copy + Swapchain Clear + Linear Blit + 3 Barriers
+~0.6–1.2 MS GPU
+Per Frame
+CODE VERIFIED
+GAIN HYPOTHESIS
+Location: renderer_vulkan/vk_presenter.cpp:540-560, 745-835
+Mechanism: PrepareFrame() runs FSR1/PP into an intermediate Frame image, flushes draw_scheduler, then Present() on present_scheduler emits an
+eAllCommands → eTransfer barrier, calls clearColorImage on the entire 2560×1440 swapchain (even when aspect ratio matches 16:9!), emits a second
+eTransfer → eTransfer barrier, executes a full-screen blitImage, and emits a third eTransfer → eAllCommands barrier.
+Cheap Confirmation: Measure "Present" pass GPU time in Metal System
+Trace (xctrace).
+Fix & Risk: Skip clearColorImage + its barrier when FitImage covers the
+full swapchain extent (16:9 on 2560×1440); narrow post-barrier from
+eAllCommands to eBottomOfPipe; optionally render pp_pass directly into
+the swapchain image when overlay is hidden. Risk: Low.
+#16 · Shader Math Flags, Pipeline Cache Warmup & Dynamic State Re-Emission ~0.3–1.0 MS GPU
+CODE VERIFIED
+LOG MEASURED
+Location: scripts/arm64/run.sh:89; patch_gow3_gpu.py:7585; vk_presenter.cpp:160-185; vk_scheduler.cpp:635
+Mechanism: Steady-state shader compiles are verified 0 in V's logs (pipeline cache hits cleanly). GOW3_PRECISE_SHADER_MATH=0 is already
+default ON (fast fragment math). However, UNCHARTED_FAST_COMPUTE_MATH was toggled off in Variant V and needs isolated A/B, and
+AllocateWorkerCommandBuffers() calls dynamic_state.Invalidate() on every submit, forcing ~15 dynamic state Vulkan commands on the first draw of
+each submit.
+Cheap Confirmation: Single-variable A/B of
+UNCHARTED_FAST_COMPUTE_MATH=1 vs 0 in heavy snow/fire scene
+(where GPU is ~50% active and compute lighting/particles are heavy).
+Fix & Risk: Keep GOW3_PRECISE_SHADER_MATH=0; enable
+UNCHARTED_FAST_COMPUTE_MATH=1 if visual A/B passes without
+NaN/white-flash artifacts. Risk: Low–Medium.
+#17 · KosmicKrisp / Metal Emulation Constraints (No Sparse Buffers, eGeneral
+Fallback, MSAA/D32S8)
+~0.5–1.5 MS GPU
+CODE VERIFIED
+GAIN HYPOTHESIS
+Location: vk_instance.cpp:277-285, 348-368; vk_rasterizer.cpp:3655-3665, 4125-4135
+Mechanism: KosmicKrisp on Apple Silicon lacks sparseResidencyBuffer (forcing dense arenas + migrations), may fall back to
+vk::ImageLayout::eGeneral if VK_EXT_attachment_feedback_loop_layout is absent, and incurs extra resolve/decompress overhead on
+D32SfloatS8Uint or MSAA targets when SetBackingSamples swaps backings (vk_runtime.cpp:760-835). Also verify whether
+GOW3_INTERNAL_WIDTH/HEIGHT=2560x1440 actually renders U2 at 1080p (verified in V handoff: scene color 0x11478e0000 and depth
+0x1132438000 stayed 1920×1080).
+Cheap Confirmation: Check startup log for attachment_feedback_loop,
+backing_swaps in GOW3_FRAME_STATS=1, and Metal System Trace
+encoder breakdown.
+Fix & Risk: Keep guest internal scene at 1080p (or 900p for heavy snow
+scenes) and use FSR1/RCAS to 2560×1440 output; avoid unnecessary
+SetBackingSamples copies. Risk: Low.
+C. CPU Side, Threading/QoS, Vblank/Flip Pacing & Patch Overhead
+#18 · Disabled UNCHARTED_GAME_QOS / UNCHARTED_GAME_ACTIVITY (P-
+Core vs E-Core & App Nap)
+~0.5–2.0 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: scripts/arm64/run.sh:91-93; out/u2-translation/runtime/modules/libScePad/ps4_pad.m:940-1000, 1110-1122
+Mechanism: run.sh disables BOTH UNCHARTED_GAME_ACTIVITY=0 and UNCHARTED_GAME_QOS=0 because uncharted_gm_time_constraint()
+(ps4_pad.m:980-985) sets a non-preemptible Mach real-time THREAD_TIME_CONSTRAINT_POLICY on the vblank thread, which caused boot stalls
+(flips=0). However, disabling the whole block ALSO disables NSActivityLatencyCritical (preventing macOS App Nap / timer coalescing!) and disables
+QOS_CLASS_USER_INTERACTIVE on Frame Submission, FlipHandler, and main threads — risking E-core scheduling on M2 (4 P-cores + 4 E-cores).
+Cheap Confirmation: Run UNCHARTED_THREAD_DUMP=10 to verify
+QoS class of DrawRec, GpuCommandProcessor, VkRecorder, and Frame
+Submission; test UNCHARTED_GAME_ACTIVITY=1 alone.
+Fix & Risk: Permanently remove/gate
+THREAD_TIME_CONSTRAINT_POLICY (leave vblank at normal
+QOS_CLASS_USER_INTERACTIVE), and re-enable
+UNCHARTED_GAME_ACTIVITY=1 +
+QOS_CLASS_USER_INTERACTIVE for GPU/render threads. Risk: Low
+(re-verify 3 clean boots).
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 6
+#19 · Guest Vblank & Flip-Rate Pacing Verification (30 Hz vs 60 Hz Cap Check) 0 OR 16.6 MS
+CODE VERIFIED
+U2 LIMITER HYP.
+Location: out/u2-translation/runtime/modules/libSceVideoOut/ps4_videoout.c:110-145, 542-605, 986-1005;
+ps4_present_queue.c:30-37; videoout/driver.cpp:722-760
+Mechanism: Verified in code: (1) vblank_thread_func ticks accurately at 60 Hz (16.667 ms) via mach_wait_until; (2) when gow3gpu_videoout_active() is
+true, flips route directly to shadPS4's VideoOutDriver::SubmitFlip (bypassing ps4_metal_screen's ps4_present_min_duration); (3) however, U2's PS4
+Collection ran at 60 fps natively on PS4, yet the guest main thread is currently observed idle in frame-pacing sleep. If U2 calls
+sceVideoOutSetFlipRate(handle, 1) (30 Hz) or paces via vblank count / EOP wait when frames exceed 16.67 ms, it will lock to 30 fps even when
+hardware could do 45–55 fps.
+Cheap Confirmation: Grep any launch.log for [videoout] SubmitFlip flip
+mode and add a 1-line log in sceVideoOutSetFlipRate (or check
+GOW3_FLIP_RATE / vblank wait counts) during the 46 fps no-wait run.
+Fix & Risk: Confirm flipRate == 0 (60 Hz) in U2; if U2 drops to 30 Hz
+double-vblank sync when missing 16.67 ms, disabling VSync FIFO (Issue
+#11) and ensuring sceVideoOutWaitVblank doesn't stall on missed slots
+unlocks 45–60 fps. Risk: Low.
+#20 · Guest Synchronization Shims & Spin/Sleep Granularity <0.3 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Location: scripts/arm64/patch_generated_runtime.py (UNCHARTED_LOW_LATENCY_SYNC, UNCHARTED_WAIT_SPIN); ps4_pad.m:1085-1109
+Mechanism: Measured wake-to-run latency is only ~6–8 µs, and guest job workers use only 2–3% CPU each. Enabling busy-spin shims
+(UNCHARTED_WAIT_SPIN=1, UNCHARTED_LOW_LATENCY_SYNC=1) on a fanless 8-core M2 Air burns power/thermal headroom for negligible
+latency gain.
+Cheap Confirmation: Already measured in wake-latency chain (Nov 20
+handoff); confirm power draw via powermetrics.
+Fix & Risk: Keep UNCHARTED_LOW_LATENCY_SYNC=0 and
+UNCHARTED_WAIT_SPIN=0 (and flip compiled binary defaults to 0 so
+spinning never wastes fanless thermal budget). Risk: None.
+#21 · TextureCache::ResolveReadbacks Called 308k–515k Times / 5s (~2,500×/
+~0.2–0.5 MS/FLIP
+CODE VERIFIED
+LOG MEASURED
+Flip)
+Location: texture_cache/texture_cache.cpp:133-136; called from buffer_cache.cpp:860, 954, 1500, 1545
+Mechanism: Logs in uma-on-3/launch.log show 515,318 calls per 5s (~103,000/s) to ResolveReadbacks() on DrawRec. Even when deferred_readbacks
+is false, every call constructs an UnchartedSync::Scope and calls FlushRetiredBacking() (loading an atomic with acquire) before checking if (!
+deferred_readbacks) return false;!
+Cheap Confirmation: Already measured at 8.8–15.7 ms per 5s window in
+uma-on-1..3/launch.log.
+Fix & Risk: Make ResolveReadbacks an inline fast-path in
+texture_cache.h checking if (!has_pending_readbacks.load(relaxed) && !
+has_retired_backing.load(relaxed)) return false; before entering the .cpp
+or constructing UnchartedSync::Scope. Risk: None.
+#22 · Hot-Path Tracing Hooks, Uncached getenv() & Duplicate Patch Instrumentation ~0.2–0.5 MS/FLIP
+CODE VERIFIED
+Location: ps4_pad.m:489, 646; ps4_videoout.c:586; vk_rasterizer.cpp:1335, 3378; liverpool.cpp:314, 321, 478, 485;
+buffer_cache.cpp:1255
+Mechanism: Multiple diagnostic patches add unguarded hot-path overhead even when disabled:
+(1) ps4_pad.m:489, 646 calls uncached getenv("UNCHARTED_INPUT_TRACE") twice per scePadReadState (linear scan of entire process
+environment!);
+(2) ps4_videoout.c:586 calls uncached getenv("UNCHARTED_FLIP_RATE") on every flip;
+(3) vk_rasterizer.cpp:3378 calls scheduler.CurrentTick() on every buffer bind even when UNCHARTED_TRACE_BIND_BUFFERS is off;
+(4) liverpool.cpp:314/321 & 478/485 have duplicate UnchartedTickWork::Record calls;
+(5) vk_rasterizer.cpp:1335, 3272 executes 3 relaxed atomic stores (vb_addr/stride/size) and UnchartedSkipPs on every draw;
+(6) buffer_cache.cpp:1255 calls fprintf + fflush(stderr) on every UMA arena creation.
+Cheap Confirmation: Direct code inspection verified above; measure with
+a clean release build without diagnostic hooks.
+Fix & Risk: Cache all getenv() calls in static const bool, gate CurrentTick()
+inside if (enabled), remove duplicate UnchartedTickWork::Record lines,
+and remove unconditional fprintf/fflush in UMA arena creation. Risk: None.
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 7
+#23 · Conservative PC-Port Fixes Adding Per-Draw/Per-Copy Cost in U2 ~0.2–0.6 MS/FLIP
+CODE VERIFIED
+GAIN HYPOTHESIS
+Location: vk_rasterizer.cpp:756 (patch_uncharted_render_visibility); vk_shader_hle.cpp:339
+(UNCHARTED_SCALAR_COPY_WHOLE_RANGE); vk_presenter.cpp:544
+Mechanism: (1) CollectRingBindings performs an acquire-load of guest_write_generation on every constant-ring lookup and loses dedup reuse
+whenever any unrelated page faults or scalar-copies anywhere in the 512 GB address space; (2) UNCHARTED_SCALAR_COPY_WHOLE_RANGE=1
+locks texture_cache.mutex and scans every overlapping image on all 28.9 scalar copies/flip; (3) GOW3_PREP_WORKERS=0 is correctly kept off on 8-
+core M2 (verified W run regressed 21.65→13.75 fps due to contention).
+Cheap Confirmation: Check GOW3_SPEC_STATS=1 ring dedup hit rate
+before/after guest_write_generation invalidations; A/B
+UNCHARTED_SCALAR_COPY_WHOLE_RANGE=0 visually.
+Fix & Risk: Scope ring invalidation to the written address range (or only
+bump generation on scalar copies, not unrelated texture/heap writes) and
+skip texture-cache lock when scalar-copy destination has no registered
+images in page table. Risk: Low (re-verify no white material flash).
+#24 · Fanless M2 Air Thermal Throttling & Unified Memory / Swap Pressure 15–35% VARIANCE
+LOG MEASURED
+THERMAL HYP.
+Location: System environment (fanless M2 MacBook Air, 12 GiB Vulkan heap, texture_cache.cpp:1505-1535)
+Mechanism: Long back-to-back A/B chains show 15–35% downward drift (e.g., uma-off-1 31.35 → uma-off-2 23.02 → uma-off-3 31.65 fps), and swap
+activity was observed during profiling. A fanless M2 Air throttles GPU/CPU package power from ~20 W burst down to ~9–11 W sustained after 3–5
+minutes, invalidating non-interleaved or uncooled A/B comparisons. Instruments + display snapshots also drop FPS by ~25% (8.94 vs. 11.94 fps in V
+handoff).
+Cheap Confirmation: Log pmset -g therm, sysctl vm.swapusage, and
+powermetrics --samplers thermal,gpu_power during a 10-minute carriage
+run.
+Fix & Risk: Adopt the strict benchmark protocol in Section 3 before
+evaluating any <15% optimization; cap texture-cache GC budget cleanly
+(GOW3_GC_BUDGET_MB) if swap occurs. Risk: None.
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 8
+3. Measurement Hygiene & Reliable M2 MacBook Air Benchmark Protocol
+With 15–35% run-to-run noise on a fanless M2 Air, single runs or sequential AAA/BBB blocks cannot distinguish a 10% win from thermal throttling
+or swap pressure. Use this standardized protocol for all 8 experiments:
+Protocol Stage Exact Requirement Rationale / Noise Eliminated
+1. Fixed Scene & Pose Two fixed checkpoints: (A) Carriage (Continue → static hanging train
+pose, flips 4000–6000); (B) Snow/Fire Wreckage (isolated SAVEDATA026
+static pose, 1,000 flips). Zero camera orbit, zero shot.py, zero xctrace
+during FPS timing runs.
+Eliminates traversal drift and the ~25%
+Instruments / display-dump overhead (8.94 vs
+11.94 fps measured in V).
+2. Pre-Run Hygiene Close browsers/IDEs/builds (W run showed Ninja cost 17% FPS:
+6.81→8.20 fps); verify AC power connected, Low Power Mode OFF;
+check sysctl vm.swapusage (<512 MB used) and pmset -g therm
+(CPU_Speed_Limit == 100).
+Eliminates background CPU/GPU contention,
+battery power limits, and unified-memory swap
+thrashing.
+3. Thermal Normalization Wait 90 s idle cool-down between arms until SoC thermal pressure returns
+to Nominal; then run 30 s warm-up in-scene before starting the flip-rate
+window.
+Prevents cold-start burst bias on Arm 1 and
+heat-soak penalty on later arms of a fanless M2
+Air.
+4. Interleaved Design Run ABABABABAB (minimum 5 paired blocks = 10 runs; flip starting arm
+on odd/even days). Never rebuild libgow3gpu.dylib or ps4_app mid-block;
+swap pre-built dylib paths via PS4_GOW3GPU_LIBRARY.
+Cancels monotonic thermal or background drift
+across paired arms.
+5. Telemetry & Stats Record UNCHARTED_FLIP_RATE=1 (compute median FPS, p50/p95/
+p99 frame time ms, and paired Δ% across the 5 pairs). Simultaneously log
+1 Hz pmset -g therm + vm_stat + (when sudo available) powermetrics --
+samplers gpu_power,cpu_power,thermal -i 2000. Require paired
+Wilcoxon/median Δ ≥ 5% with 4/5 pairs agreeing in sign to promote a
+default.
+Separates true software gains from clock-
+frequency changes (compare FPS normalized
+by GPU MHz/W if throttling occurs).
+4. Prioritized Plan: 8 Experiments to Maximize Chance of 60 FPS
+Key Ordering Principle: Because synchronous readbacks obey wait conservation, Experiment 1 must break all three synchronous EOP/HLE
+readback stalls simultaneously. Only after DrawRec is unblocked will VSync/pipelining (Exp 2), CPU hot-path fixes (Exp 3–4), TBDR/barrier
+reductions (Exp 5–6), and repaired coarse UMA aliasing (Exp 7) express their full FPS gains.
+# Experiment & Target Issues Expected Gain Cheapest Confirming Measurement Exact Mechanism, Order Rationale & Risk
+1 Simultaneous Async Readback
+Bundle
+Issues #1, #2, #6
++10–16 ms
+(30 → 44–48 fps)
+ABABAB with
+UNCHARTED_TINY_STALE=1 +
+UNCHARTED_ASYNC_SMALL_READ
+BACK=1 (test ungated EOP label like
+PC BB_READBACK_SMALL_GATE=0)
++ UNCHARTED_SCOPY_FAST=1;
+check UNCHARTED_TRACE_SYNC=1
+blocked ms & 20-frame visual check.
+Must run first to break wait conservation.
+Moves 1×1 RT (19.7 ms) to 1-frame-late, small
+buffers (5.6 ms) to async landing worker, and
+scalar-copy to exact-range download. Risk:
+Medium (verify no autofocus/brightness/white-
+flash glitch).
+2 Disable VSync FIFO + 2 Frames
+Ahead + QoS Fix
+Issues #11, #18, #19
++2–6 ms
+(eliminates 30 fps
+snap)
+ABABAB on top of Exp 1: VSync OFF
+(Mailbox/Immediate) +
+GOW3_FRAMES_AHEAD=2 +
+UNCHARTED_GAME_ACTIVITY=1 +
+P-core QoS (WITHOUT
+THREAD_TIME_CONSTRAINT). Log
+sceVideoOutSetFlipRate to verify 60 Hz.
+Only pays off after Exp 1 removes
+synchronous Finishes (which forced 0-ahead).
+Prevents 17 ms frames from snapping to 33.3
+ms under FIFO and keeps GPU threads on M2
+P-cores. Risk: Low (verify 3 clean boots).
+3 O(1) GetDenseArena + Pre-
+Aligned Coarse Arenas + Queue
+Migration
+Issues #3, #4
++3–6 ms
+(DrawRec -14%
+CPU + -2–5 ms
+Finish)
+Apply patch_dense_arena_fast + 16–32
+MB aligned arena granularity +
+UNCHARTED_DENSE_MIGRATION_Q
+UEUE=1 (remove second migration
+Finish); measure DrawRec CPU% and
+UNCHARTED_TRACE_DENSE_AREN
+A=1 count.
+Eliminates the O(N) double linear scan + heap
+std::vector per bind (11–14% DrawRec) and
+collapses migration Finish stalls (1–7 ms/flip).
+Risk: Low.
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 9
+# Experiment & Target Issues Expected Gain Cheapest Confirming Measurement Exact Mechanism, Order Rationale & Risk
+4 Eliminate Compute Per-Packet
+Drains + Patch Overhead
+Cleanup
+Issues #6, #8, #21, #22
++1.5–3.0 ms
+(Stage A drain -12–
+17%)
+Enable
+UNCHARTED_COMPUTE_PACKET_D
+RAIN=1, inline ResolveReadbacks fast-
+path, cache getenv(), remove duplicate
+UnchartedTickWork::Record, scope
+UNCHARTED_SCALAR_COPY_ORDE
+RED drains. Check
+GOW3_FRAME_STATS=1 Stage A wait
+%.
+Removes unnecessary DrainDrawPipe stalls
+on compute ring Nops/SetShRegs and trims
+~500k/5s ResolveReadbacks + uncached
+getenv overhead. Risk: Low.
+5 Narrow eAllCommands Barriers &
+Reduce Render-Pass Splits
+Issues #9, #15
++1.5–3.5 ms GPU
+(fewer Metal
+encoder splits)
+Run GOW3_PERF_DIAG=1 (Pass
+end: ... resumed) and xctrace Metal
+System Trace before/after narrowing
+BindTextures & FlushBarriers stage
+masks and skipping redundant
+swapchain clearColorImage.
+Every FlushBarriers() calls EndRendering()
+and splits Metal's tile encoder. Narrowing
+stage masks and avoiding false-positive
+flushes keeps tile memory hot on M2. Risk:
+Medium (visual regression check).
+6 TBDR Attachment eDontCare
+Load/Store Optimization
+Issue #5
++1.5–3.0 ms GPU
+(DRAM bandwidth
+drop)
+In vk_scheduler.cpp:98-125, audit
+depth/stencil and transient color targets;
+emit eDontCare where overwritten/
+discarded. Confirm via Metal System
+Trace GPU active ms and memory
+bandwidth.
+Directly attacks the 13.2 ms carriage / 45 ms
+wreckage Metal GPU floor by eliminating
+redundant tile-to-DRAM writebacks on Apple
+Silicon TBDR. Risk: Medium (incorrect discard
+causes corruption).
+7 Coarse-Region UMA Aliasing +
+Disable Buffer-Only mprotect
+Issues #7, #10, #12
++2.0–4.0 ms
+(-1,143 faults/s +
+zero-copy)
+Replace 1,300 micro-imports with <32
+coarse 64–256 MB
+VkImportMemoryHostPointerInfoEXT
+regions, disable buffer-only write-
+protection (keep textures tracked), drop
+fprintf/fflush & migration Finishes. Check
+SIGSEGV fault rate & ABABAB FPS.
+Fixes all 5 root causes of the earlier UMA
+regression. Must run after Exp 1 so lag=0
+waits don't mask zero-copy gains. Keep
+ConstantRing snapshots for small uniforms!
+Risk: High (live-memory hazards).
+8 Descriptor/Vertex-Input State
+Dedup + Dynamic Scene
+Resolution Scaling
+Issues #13, #16, #17
++1–2 ms CPU
++ +8–18 ms GPU
+(wreckage)
+Deduplicate consecutive
+pushDescriptorSetKHR /
+setVertexInputEXT calls; test
+UNCHARTED_FAST_COMPUTE_MAT
+H=1; test 900p/810p internal scene +
+FSR1/RCAS to 2560×1440 in snow/fire
+wreckage.
+Required to bring heavy GPU-bound scenes
+(wreckage, currently ~45 ms GPU) toward 45–
+60 fps on a fanless M2 Air while preserving
+2560×1440 HUD/output sharpness. Risk: Low.
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 10
+5. Verification Ledger: Code-Verified Facts vs. Log-Measured Data vs. Hypotheses
+Strict audit separation of every claim in this report so engineering effort is spent only on confirmed bottlenecks.
+Evidence Class Claim / Finding Exact Source Anchor or Confirming Check
+Code Verified
+Log Measured
+1×1 R32Sfloat RT at 0x103a810000 causes a synchronous
+Scheduler::Finish() averaging 19.72 ms across 5,399 calls.
+texture_cache.cpp:395, 1261-1305; /tmp/uncharted-arm-
+texdl-on/launch.log
+Code Verified
+Log Measured
+GOW3_UMA_ALIAS=1 had 78.7% lag=0 waits (11,787/14,984
+blocking 26.2 s), created 1,225–1,504 separate imports, kept
+mprotect faults active, and ran 2× migration Finish().
+buffer_cache.cpp:677-715, 1255, 1326, 1361, 1512-1523; /
+tmp/uncharted-arm-trace-on/launch.log; uma-{off,on}-{1,2,3}/
+launch.log
+Code Verified GetDenseArena does an O(N) double linear scan with a heap
+std::vector on every bind; patch_dense_arena_fast is default OFF
+and unapplied to buffer_cache.cpp.
+buffer_cache.cpp:1196-1220; scripts/arm64/
+patch_gow3_gpu.py:9270
+Code Verified ProcessCompute calls DrainDrawPipe(ReasonCompute) on every
+async compute PM4 packet; run.sh enables
+UNCHARTED_SCALAR_COPY_ORDERED=1 for U2.
+amdgpu/liverpool.cpp:850; scripts/arm64/run.sh:121;
+patch_gow3_gpu.py:7147-7225
+Code Verified BeginRendering hardcodes eStore on all attachments;
+Runtime::FlushBarriers() splits render passes and emits global
+eAllCommands barriers.
+vk_scheduler.cpp:101-125, 760; vk_runtime.cpp:104-106,
+912-945; vk_rasterizer.cpp:3655-3672
+Code Verified
+Log Measured
+Swapchain: VSync on (Fifo) is active by default;
+GOW3_FRAMES_AHEAD=1 caps frames in flight;
+vblank_thread_func ticks at 60 Hz via mach_wait_until.
+vk_swapchain.cpp:229; vk_presenter.cpp:575-586;
+ps4_videoout.c:117; /tmp/uncharted-arm-trace-on/launch.log
+Code Verified
+Log Measured
+ResolveReadbacks runs 308k–515k×/5s; uncached getenv() in
+ps4_pad.m & ps4_videoout.c; duplicate
+UnchartedTickWork::Record in liverpool.cpp.
+texture_cache.cpp:133; ps4_pad.m:489, 646;
+ps4_videoout.c:586; liverpool.cpp:314, 321, 478, 485
+Code Verified PC port defaults to ungated async small readbacks
+(BB_READBACK_SMALL_DEFER=1, GATE=0) to preserve CPU/
+GPU overlap (27→60 fps in U3 vs 46 fps gated).
+gpu/shadps4/video_core/renderer_vulkan/
+vk_rasterizer.cpp:2078-2108
+Hypothesis Exact GPU ms savings of TBDR eDontCare load/store (#5) and
+narrowed eAllCommands barriers (#9) on KosmicKrisp/M2 (~3–6.5
+ms combined).
+Confirm via xctrace Metal System Trace (encoder count,
+store actions, memory bandwidth) + GOW3_PERF_DIAG=1
+pass-split counts.
+Hypothesis Whether U2's guest frame limiter calls sceVideoOutSetFlipRate(1)
+(30 Hz) or double-vblank paces when missing 16.67 ms.
+Confirm by logging sceVideoOutSetFlipRate and
+sceVideoOutWaitVblank call rates during a 45+ fps run (Exp
+2).
+Hypothesis Per-draw KosmicKrisp pushDescriptorSetKHR & setVertexInputEXT
+CPU overhead (~1–2 ms/flip) and
+UNCHARTED_FAST_COMPUTE_MATH=1 GPU gain in snow/fire.
+Confirm via Instruments Time Profiler on gow3:VkRecorder
+and single-variable A/B of
+UNCHARTED_FAST_COMPUTE_MATH=1.
+Hypothesis Downward FPS drift over long chains is primarily M2 Air fanless
+thermal throttling (~20 W → ~10 W) plus occasional unified-memory
+swap.
+Confirm by logging pmset -g therm, powermetrics, and sysctl
+vm.swapusage across a 10-minute carriage run.
+Audit Scope & Constraints: Read-only audit performed on /Users/ihabfawaqa/Downloads/uncharted-arm (no source files modified). External reference repository
+~/Downloads/gow3-arm64-runtime-int was outside connected folder sandbox permissions; all cross-port comparisons were verified directly against the in-repo PC
+port (gpu/shadps4/video_core/) and the patched GoW3-derived ARM64 GPU tree (out/u1-translation/gow3gpu-source/gpu/shadps4/video_core/). All log metrics
+were extracted directly from /tmp/uncharted-arm-* and handoff traces.
+Uncharted 2 (PS4 ARM64 Port) — 60 FPS Performance Audit · Read-Only Code & Trace Analysis Page 11

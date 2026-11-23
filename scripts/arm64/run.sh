@@ -81,6 +81,7 @@ prepare() {  # $1 = u1|u2|u3, $2 = build directory
   # The ARM64 build applies a local guard change so unresolved SRT reads may use
   # the renderer's existing BDA guest-memory path for this experimental target.
   export GOW3_DIRECT_MEMORY_ACCESS="${GOW3_DIRECT_MEMORY_ACCESS:-1}"
+  export GOW3_PRECISE_SHADER_MATH="${GOW3_PRECISE_SHADER_MATH:-0}"
   # Experimental runtime layers, off until proven (the game-mode block made a run never present a
   # frame; the low-latency sync layer is unmeasured). Override with =1 to test.
   export UNCHARTED_GAME_ACTIVITY="${UNCHARTED_GAME_ACTIVITY:-0}"
@@ -117,7 +118,14 @@ trap 'stopping=1; [[ -n "$child" ]] && kill -TERM "$child" 2>/dev/null || true' 
 while true; do
   rm -f "$HANDOFF"
   cd "$BUILD_DIR"
-  ./ps4_app ${APP_ARGS[@]+"${APP_ARGS[@]}"} &
+  # U2 consumes scalar-copy results while preparing subsequent shader resources.
+  # Match the PC renderer's ordering before walking those tables.
+  scalar_copy_ordered_default=0
+  if [[ "$GAME" == u2 ]]; then
+    scalar_copy_ordered_default=1
+  fi
+  UNCHARTED_SCALAR_COPY_ORDERED="${UNCHARTED_SCALAR_COPY_ORDERED:-$scalar_copy_ordered_default}" \
+    ./ps4_app ${APP_ARGS[@]+"${APP_ARGS[@]}"} &
   child=$!
   status=0
   wait "$child" || status=$?

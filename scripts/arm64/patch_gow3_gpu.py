@@ -6446,6 +6446,95 @@ def patch_tiny_readback(root: Path) -> None:
     print("tiny readback applied")
 
 
+UC_TS_HELPER = r'''// UNCHARTED_TINY_STALE (opt-in, default off): tiny readbacks (UnchartedTinyReadback) are submitted
+// without a Finish. Each copy is landed in guest memory at a later end-of-pipe event, once its
+// submit has completed, so the CPU sees a value one flip old instead of waiting for the GPU.
+static bool UnchartedTinyReadback(const Image& image);
+static bool UnchartedTinyStale() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_TINY_STALE");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
+'''
+UC_TS_ANCHOR_HELPER = "// gow3: every copy is recorded first and the GPU is waited for once. A wait per image (as\n"
+UC_TS_LOOP_OLD = ("    for (const ImageId image_id : download_images) {\n"
+                  "        if (auto download = RecordImageDownload(image_id)) {\n"
+                  "            pending.push_back(*download);\n")
+UC_TS_LOOP_NEW = ("    for (const ImageId image_id : download_images) {\n"
+                  "        if (auto download = RecordImageDownload(image_id)) {\n"
+                  "            if (UnchartedTinyStale() && UnchartedTinyReadback(slot_images[image_id])) {\n"
+                  "                tiny_now.push_back(*download);\n"
+                  "                continue;\n"
+                  "            }\n"
+                  "            pending.push_back(*download);\n")
+UC_TS_CLEAR_OLD = ("    download_images.clear();\n"
+                   "    if (pending.empty()) {\n"
+                   "        return;\n"
+                   "    }\n")
+UC_TS_CLEAR_NEW = ("    download_images.clear();\n"
+                   "    if (UnchartedTinyStale()) {\n"
+                   "        const auto land = [this](const PendingDownload& download) {\n"
+                   "            download.staging.Invalidate();\n"
+                   "            Core::Memory::Instance()->TryWriteBacking(download.guest_address,\n"
+                   "                                                      download.staging.mapped,\n"
+                   "                                                      download.size);\n"
+                   "            runtime.GetStagingPool().FreeDeferred(download.staging);\n"
+                   "        };\n"
+                   "        // Land the copies whose submit has completed; never wait for them.\n"
+                   "        for (auto it = tiny_stale.begin(); it != tiny_stale.end();) {\n"
+                   "            if (scheduler.IsFree(it->first)) {\n"
+                   "                land(it->second);\n"
+                   "                it = tiny_stale.erase(it);\n"
+                   "            } else {\n"
+                   "                ++it;\n"
+                   "            }\n"
+                   "        }\n"
+                   "        if (!tiny_now.empty()) {\n"
+                   "            const u64 tick = scheduler.SubmitForLanding();\n"
+                   "            for (const PendingDownload& download : tiny_now) {\n"
+                   "                tiny_stale.emplace_back(tick, download);\n"
+                   "            }\n"
+                   "            tiny_now.clear();\n"
+                   "        }\n"
+                   "        // Bounded: only when the GPU is more than four submits behind does it wait.\n"
+                   "        while (tiny_stale.size() > 4) {\n"
+                   "            scheduler.Wait(tiny_stale.front().first);\n"
+                   "            land(tiny_stale.front().second);\n"
+                   "            tiny_stale.erase(tiny_stale.begin());\n"
+                   "        }\n"
+                   "    }\n"
+                   "    if (pending.empty()) {\n"
+                   "        return;\n"
+                   "    }\n")
+UC_TS_HDR_OLD = "    std::unordered_set<ImageId> download_images;\n"
+UC_TS_HDR_NEW = (UC_TS_HDR_OLD +
+                 "    /// UNCHARTED_TINY_STALE (opt-in): tiny readback copies of this flip, and copies submitted\n"
+                 "    /// without a wait as (submit tick, copy) until their tick is free.\n"
+                 "    std::vector<PendingDownload> tiny_now;\n"
+                 "    std::vector<std::pair<u64, PendingDownload>> tiny_stale;\n")
+
+
+def patch_tiny_stale(root: Path) -> None:
+    """UNCHARTED_TINY_STALE (opt-in, default off): tiny readback copies are submitted without
+    waiting; they land in guest memory at a later end-of-pipe event once their tick is free."""
+    cpp = root / "shadps4/video_core/texture_cache/texture_cache.cpp"
+    hdr = root / "shadps4/video_core/texture_cache/texture_cache.h"
+    text = cpp.read_text(encoding="utf-8")
+    if "UnchartedTinyStale" in text:
+        return
+    text = _uc_once(text, UC_TS_ANCHOR_HELPER, UC_TS_HELPER + UC_TS_ANCHOR_HELPER, "tiny stale helper")
+    text = _uc_once(text, UC_TS_LOOP_OLD, UC_TS_LOOP_NEW, "tiny stale download loop")
+    text = _uc_once(text, UC_TS_CLEAR_OLD, UC_TS_CLEAR_NEW, "tiny stale land and submit")
+    cpp.write_text(text, encoding="utf-8")
+    header = hdr.read_text(encoding="utf-8")
+    header = _uc_once(header, UC_TS_HDR_OLD, UC_TS_HDR_NEW, "tiny stale members")
+    hdr.write_text(header, encoding="utf-8")
+    print("tiny stale applied")
+
+
 UC_H_HEADER = r'''// SPDX-License-Identifier: GPL-2.0-or-later
 // uncharted-arm (ported from the PC port's bbport_focus_fix.h): resolution independent aiming
 // autofocus centre, shared by the shader recompiler and the shader cache.
@@ -6874,8 +6963,8 @@ inline bool Active() {
     return Depth() > 0;
 }
 
-inline void Begin() {
-    if (Enabled()) {
+inline void Begin(bool force = false) {
+    if (force || Enabled()) {
         ++Depth();
     }
 }
@@ -6887,8 +6976,8 @@ inline void Defer(std::function<void()> fn) {
 
 // Ends the event: one drain (only when something was deferred), then the deferred work in order.
 template <typename Drain>
-inline void End(Drain&& drain) {
-    if (!Enabled()) {
+inline void End(Drain&& drain, bool force = false) {
+    if (!force && !Enabled()) {
         return;
     }
     --Depth();
@@ -6967,7 +7056,7 @@ def patch_uncharted_coalesce(root: Path) -> None:
         tex.write_text(text, encoding="utf-8")
     # buffer_cache.cpp: DownloadMemory's write-back becomes a closure; deferred inside an event.
     buf = root / "shadps4/video_core/buffer_cache/buffer_cache.cpp"
-    text = buf.read_text(encoding="utf-8")
+    original = text = buf.read_text(encoding="utf-8")
     if "UnchartedCoalesce::Active()" not in text:
         text = _uc_once(text, '#include "video_core/uncharted_sync_trace.h"\n',
                         '#include "video_core/uncharted_sync_trace.h"\n' + inc, "buffer include")
@@ -7001,8 +7090,2768 @@ def patch_uncharted_coalesce(root: Path) -> None:
             "\n"
             "namespace {\n",
             "buffer download tail")
+    retry_guard = "    const bool pending_retry = coalesced &&\n"
+    if retry_guard not in text:
+        text = _uc_once(
+            text,
+            "    const auto write_back = [this, arena_base, device_addr, size, download, copies] {\n",
+            "    const bool coalesced = UnchartedCoalesce::Active();\n"
+            "    const auto write_back = [this, arena_base, device_addr, size, download, copies, coalesced] {\n",
+            "buffer writeback batching state")
+        text = _uc_once(
+            text,
+            "            gpu_modified_ranges.Add(dst_addr, copy.size);\n",
+            "            gpu_modified_ranges.Add(dst_addr, copy.size);\n"
+            "            if (coalesced) {\n"
+            "                memory_tracker->MarkRegionAsGpuModified(dst_addr, copy.size);\n"
+            "            }\n",
+            "buffer writeback retry page")
+        text = _uc_once(
+            text,
+            "    if (!written_back) {\n"
+            "        return;\n"
+            "    }\n"
+            "    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);\n",
+            "    // An earlier writeback may have requeued bytes on the same tracker page.\n"
+            "    const VAddr page_start = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);\n"
+            "    const VAddr page_end = Common::AlignUp(device_addr + size, TRACKER_BYTES_PER_PAGE);\n"
+            + retry_guard +
+            "                               gpu_modified_ranges.Intersects(page_start, page_end - page_start);\n"
+            "    if (!written_back || pending_retry) {\n"
+            "        return;\n"
+            "    }\n"
+            "    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);\n",
+            "buffer writeback retry guard")
+    tracker = root / "shadps4/video_core/buffer_cache/memory_tracker.h"
+    tracker_text = tracker.read_text(encoding="utf-8")
+    if "void MarkRegionAsGpuModified(" not in tracker_text:
+        anchor = "    /// Unmark region as modified from the host GPU\n"
+        tracker_text = _uc_once(
+            tracker_text, anchor,
+            """    /// Restore the page flags when a deferred writeback needs to be retried.
+    void MarkRegionAsGpuModified(VAddr gpu_addr, u64 size) {
+        IteratePages<false>(gpu_addr, size, [](RegionManager* manager, u64 offset, size_t bytes) {
+            std::scoped_lock lk{manager->lock};
+            manager->template ChangeRegionState<Type::GPU, true>(manager->GetCpuAddr() + offset,
+                                                                 bytes);
+        });
+    }
+
+""" + anchor, "buffer writeback retry tracker")
+        tracker.write_text(tracker_text, encoding="utf-8")
+    if text != original:
         buf.write_text(text, encoding="utf-8")
     print("uncharted sync coalesce applied")
+
+
+def patch_u2_pc_copy_order(root: Path) -> None:
+    """Opt-in PC scalar-copy ordering and exact GPU-written range checks."""
+    base = root / "shadps4/video_core"
+    renderer = base / "renderer_vulkan"
+    anchors = {
+        renderer / "vk_shader_hle.h": [
+            ("bool IsOrderedScalarCopy(",
+             "/// Attempts to execute a shader using HLE if possible.\n",
+             "bool IsOrderedScalarCopy(const Shader::Info& info);\n\n")],
+        renderer / "vk_shader_hle.cpp": [
+            ("static bool ScalarCopyHleEnabled(",
+             """static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
+                                 Rasterizer& rasterizer, u64 group_size) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_SCALAR_COPY_HLE");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled || info.buffers.size() != 2) {
+""",
+             """static bool ScalarCopyHleEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_SCALAR_COPY_HLE");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+bool IsOrderedScalarCopy(const Shader::Info& info) {
+    static const bool ordered = [] {
+        const char* env = std::getenv("UNCHARTED_SCALAR_COPY_ORDERED");
+        return env && env[0] == '1';
+    }();
+    return ordered && ScalarCopyHleEnabled() &&
+           (info.pgm_hash == SCALAR_COPY_SHADER_HASH || info.pgm_hash == SCALAR_COPY64_SHADER_HASH);
+}
+
+static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
+                                 Rasterizer& rasterizer, u64 group_size) {
+    if (!ScalarCopyHleEnabled() || info.buffers.size() != 2) {
+"""),
+            ("buffer_cache.NeedsGuestReadback(src.base_address, size)",
+             "    const bool src_gpu = buffer_cache.IsRegionGpuModified(src.base_address, size);\n",
+             "    const bool src_gpu = buffer_cache.NeedsGuestReadback(src.base_address, size);\n")],
+        renderer / "vk_rasterizer.cpp": [
+            ("if (IsOrderedScalarCopy(pipeline->GetStage(Shader::SwStage::Compute)))",
+             """    if (pipelined) {
+        PostDraw(pipeline, nullptr, false, 0, &CsRegs());
+        return;
+    }
+    DispatchRecord(pipeline);
+""",
+             """    if (pipelined) {
+        // Let guest-memory copies finish before the command thread flattens the next SRT.
+        if (IsOrderedScalarCopy(pipeline->GetStage(Shader::SwStage::Compute))) {
+            DrainDrawPipe();
+        } else {
+            PostDraw(pipeline, nullptr, false, 0, &CsRegs());
+            return;
+        }
+    }
+    DispatchRecord(pipeline);
+"""),
+            ("buffer_cache.NeedsGuestReadback(address, size)",
+             """        if (buffer_cache.IsRegionGpuModified(address, size)) {
+            UnchartedSync::Scope sync_scope{false, "small_written:ReadMemory"};""",
+             """        if (buffer_cache.NeedsGuestReadback(address, size)) {
+            UnchartedSync::Scope sync_scope{false, "small_written:ReadMemory"};""")],
+        base / "buffer_cache/buffer_cache.h": [
+            ("bool NeedsGuestReadback(",
+             "    [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);\n",
+             "    [[nodiscard]] bool NeedsGuestReadback(VAddr addr, size_t size);\n")],
+        base / "buffer_cache/buffer_cache.cpp": [
+            ("bool BufferCache::NeedsGuestReadback(",
+             "void BufferCache::ProcessFaultBuffer() {\n",
+             """bool BufferCache::NeedsGuestReadback(VAddr addr, size_t size) {
+    static const bool exact = [] {
+        const char* env = std::getenv("UNCHARTED_READBACK_EXACT_RANGES");
+        return env && env[0] == '1';
+    }();
+    // The caller owns the recording caches. A neighboring GPU write can dirty this page.
+    return IsRegionGpuModified(addr, size) &&
+           (!exact || gpu_modified_ranges.Intersects(addr, size));
+}
+
+""")],
+    }
+    insert_before = {"bool IsOrderedScalarCopy(", "bool BufferCache::NeedsGuestReadback("}
+    updates = {}
+    for path, edits in anchors.items():
+        original = text = path.read_text(encoding="utf-8")
+        for marker, anchor, replacement in edits:
+            if marker in text:
+                continue
+            if text.count(anchor) != 1:
+                raise SystemExit(f"Expected one PC copy anchor for {marker} in {path}")
+            if marker in insert_before:
+                replacement += anchor
+            elif marker == "bool NeedsGuestReadback(":
+                replacement = anchor + replacement
+            text = text.replace(anchor, replacement, 1)
+        if text != original:
+            updates[path] = text
+    for path, text in updates.items():
+        path.write_text(text, encoding="utf-8")
+
+
+def patch_u2_deferred_readback_empty_queue(root: Path) -> None:
+    """Keep empty image-download batches from draining outstanding host copies."""
+    path = root / "shadps4/video_core/texture_cache/texture_cache.cpp"
+    text = path.read_text(encoding="utf-8")
+    if '"UNCHARTED_DEFERRED_READBACK_EMPTY_QUEUE"' in text:
+        return
+    old = """    if (deferred_readbacks) {
+        // Upload workers must finish reading RAM before these pages become inaccessible.
+        FlushRetiredBacking();
+        scheduler.WaitHostCopies();
+        std::scoped_lock readback_lock{readback_mutex};
+"""
+    new = """    if (deferred_readbacks) {
+        FlushRetiredBacking();
+        static const bool empty_queue_fast_path = [] {
+            const char* value = std::getenv("UNCHARTED_DEFERRED_READBACK_EMPTY_QUEUE");
+            return value && value[0] == '1';
+        }();
+        if (empty_queue_fast_path) {
+            bool empty;
+            {
+                std::scoped_lock queue_lock{download_images_mutex};
+                empty = download_images.empty();
+            }
+            if (empty) {
+                // Existing readbacks still retire. No new pages need to be protected.
+                if (has_pending_readbacks.load(std::memory_order_acquire)) {
+                    std::scoped_lock readback_lock{readback_mutex};
+                    RetireReadbacks();
+                }
+                return;
+            }
+        }
+        // Upload workers must finish reading RAM before these pages become inaccessible.
+        scheduler.WaitHostCopies();
+        std::scoped_lock readback_lock{readback_mutex};
+"""
+    if text.count(old) != 1:
+        raise SystemExit(f"Expected one deferred image readback anchor in {path}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def patch_u2_batch_small_readback(root: Path) -> None:
+    """Submit the small buffer downloads for one EOP together, before the guest label."""
+    path = root / "shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp"
+    text = path.read_text(encoding="utf-8")
+    if '"UNCHARTED_BATCH_SMALL_READBACK"' in text:
+        return
+    include = '#include "video_core/uncharted_sync_trace.h"\n'
+    text = _uc_once(text, include, include + '#include "video_core/uncharted_coalesce.h"\n',
+                    "small readback batch include")
+    old = """    for (const auto& [address, size] : ranges) {
+        if (buffer_cache.NeedsGuestReadback(address, size)) {
+            UnchartedSync::Scope sync_scope{false, "small_written:ReadMemory"};
+            buffer_cache.ReadMemory(address, size, false, true);
+        }
+    }
+}
+
+void Rasterizer::ProcessDownloadImages() {
+"""
+    new = """    static const bool batch_enabled = [] {
+        const char* value = std::getenv("UNCHARTED_BATCH_SMALL_READBACK");
+        return value && value[0] == '1';
+    }();
+    // Reuse an outer EOP batch if one is active. Otherwise combine this event's buffer
+    // transfers and land the bytes before returning to the code that publishes its label.
+    const bool batch = batch_enabled && ranges.size() > 1 && !UnchartedCoalesce::Active();
+    if (batch) {
+        UnchartedCoalesce::Begin(true);
+    }
+    for (const auto& [address, size] : ranges) {
+        if (buffer_cache.NeedsGuestReadback(address, size)) {
+            UnchartedSync::Scope sync_scope{false, "small_written:ReadMemory"};
+            buffer_cache.ReadMemory(address, size, false, true);
+        }
+    }
+    if (batch) {
+        UnchartedCoalesce::End([this] { scheduler.Finish(); }, true);
+    }
+}
+
+void Rasterizer::ProcessDownloadImages() {
+"""
+    text = _uc_once(text, old, new, "small readback batch")
+    path.write_text(text, encoding="utf-8")
+
+
+def patch_u2_batch_scalar_copy_readbacks(root: Path) -> None:
+    """Resolve GPU-dirty scalar copy inputs and destinations in the same submission."""
+    base = root / "shadps4/video_core"
+    shader = base / "renderer_vulkan/vk_shader_hle.cpp"
+    header = base / "buffer_cache/buffer_cache.h"
+    shader_text = shader.read_text(encoding="utf-8")
+    header_text = header.read_text(encoding="utf-8")
+    if '"UNCHARTED_BATCH_SCALAR_COPY_READBACKS"' not in shader_text:
+        include = '#include "video_core/uncharted_sync_trace.h"\n'
+        shader_text = _uc_once(shader_text, include,
+                               include + '#include "video_core/uncharted_coalesce.h"\n',
+                               "scalar copy readback batch include")
+        old = """    if (src_gpu) {
+        // The GPU may hold the newest bytes of the source: they go into guest memory first.
+"""
+        new = """    static const bool batch_readbacks = [] {
+        const char* value = std::getenv("UNCHARTED_BATCH_SCALAR_COPY_READBACKS");
+        return value && value[0] == '1';
+    }();
+    // Preserve the destination's GPU-written bytes before the guest copy. This also avoids
+    // downloading its previous contents over the new bytes during InvalidateMemory.
+    if (batch_readbacks && !UnchartedCoalesce::Active() &&
+        buffer_cache.IsRegionGpuModified(dst.base_address, size)) {
+        UnchartedSync::Scope sync_scope{false, "scalar_copy_hle:BatchReadbacks"};
+        UnchartedCoalesce::Begin(true);
+        if (src_gpu) {
+            buffer_cache.ReadMemory(src.base_address, size, false, true);
+        }
+        buffer_cache.ReadMemory(dst.base_address, size, false, true);
+        UnchartedCoalesce::End([&rasterizer] { rasterizer.Finish(); }, true);
+        // Failed writebacks can leave either range GPU-owned. Let the regular dispatch
+        // handle the copy in that case so the CPU never uses stale source bytes.
+        if (buffer_cache.IsRangeGpuWritten(src.base_address, size) ||
+            buffer_cache.IsRangeGpuWritten(dst.base_address, size)) {
+            return false;
+        }
+    } else if (src_gpu) {
+        // The GPU may hold the newest bytes of the source: they go into guest memory first.
+"""
+        shader_text = _uc_once(shader_text, old, new, "scalar copy readback batch")
+    if "bool IsRangeGpuWritten(" not in header_text:
+        anchor = "    [[nodiscard]] bool NeedsGuestReadback(VAddr addr, size_t size);\n"
+        header_text = _uc_once(
+            header_text, anchor, anchor + """    [[nodiscard]] bool IsRangeGpuWritten(VAddr addr, size_t size) const {
+        return gpu_modified_ranges.Intersects(addr, size);
+    }
+""", "exact scalar copy writeback check")
+    for path, updated in ((shader, shader_text), (header, header_text)):
+        if path.read_text(encoding="utf-8") != updated:
+            path.write_text(updated, encoding="utf-8")
+
+
+def patch_host_copy_checkpoint(root: Path) -> None:
+    """Wait for the host copies already issued, without draining a changing global queue."""
+    copy = root / "shim/gow3_copy.cpp"
+    header = root / "shim/gow3_copy.h"
+    scheduler = root / "shadps4/video_core/renderer_vulkan/vk_scheduler.cpp"
+    scheduler_header = scheduler.with_suffix(".h")
+    edits = {
+        copy: [
+            ("void WaitIssued(", "    void Run(std::size_t count,", """    template <typename FinishLocal>
+    void WaitIssued(FinishLocal&& finish_local) {
+        std::unique_lock lk{mutex};
+        if (pending == 0 && epochs.size() == 1 && !draining) {
+            lk.unlock();
+            finish_local();
+            return;
+        }
+        const auto complete = std::make_shared<bool>(false);
+        epochs.back().callbacks.emplace_back([this, complete] {
+            std::scoped_lock lk{mutex};
+            *complete = true;
+            checkpoint_cv.notify_all();
+        });
+        epochs.emplace_back();
+        // Run the caller's small batch inline, as WaitAsync does, without waking a worker for it.
+        lk.unlock();
+        finish_local();
+        lk.lock();
+        // Park here so the waiting thread cannot enter a later callback while helping.
+        checkpoint_cv.wait(lk, [&] { return *complete; });
+    }
+
+    void Run(std::size_t count,"""),
+            ("std::condition_variable checkpoint_cv;", "    std::condition_variable cv;\n",
+             "    std::condition_variable cv;\n    std::condition_variable checkpoint_cv;\n"),
+            ("void WaitAsyncThroughIssued() {", """void WaitAsync() {
+    // The caller's own batch runs here: handing it over only to wait for it costs a wakeup.
+    if (!batch.items.empty()) {
+        for (const auto& item : batch.items) {
+            item.run(item);
+        }
+        batch.items.clear();
+        batch.bytes = 0;
+    }
+    GetPool().WaitAll();
+}
+""", """static void FinishLocalBatch() {
+    for (const auto& item : batch.items) {
+        item.run(item);
+    }
+    batch.items.clear();
+    batch.bytes = 0;
+}
+
+void WaitAsyncThroughIssued() {
+    GetPool().WaitIssued(FinishLocalBatch);
+}
+
+void WaitAsync() {
+    FinishLocalBatch();
+    GetPool().WaitAll();
+}
+"""),
+        ],
+        header: [("void WaitAsyncThroughIssued();", "void WaitAsync();\n",
+                  "void WaitAsync();\n\n"
+                  "/// Finishes the local batch and waits for previously issued host copies.\n"
+                  "void WaitAsyncThroughIssued();\n")],
+        scheduler_header: [("void WaitHostCopies(bool submitting);",
+                            "    void SubmitExecution(SubmitInfo& info);\n",
+                            "    void SubmitExecution(SubmitInfo& info);\n"
+                            "    void WaitHostCopies(bool submitting);\n")],
+        scheduler: [
+            ("void Scheduler::WaitHostCopies(bool submitting)", "void Scheduler::WaitHostCopies() {\n",
+             """void Scheduler::WaitHostCopies() {
+    WaitHostCopies(false);
+}
+
+void Scheduler::WaitHostCopies(bool submitting) {
+"""),
+            ("WaitHostCopies(true);", """    uncharted_trace_stage("before-wait-host-copies");
+    WaitHostCopies();
+""", """    uncharted_trace_stage("before-wait-host-copies");
+    WaitHostCopies(true);
+"""),
+            ('"UNCHARTED_HOST_COPY_CHECKPOINT"',
+                     """    Gow3Stats::WaitTimer timer{Gow3Stats::copy_threads_wait_ns};
+    Gow3Copy::WaitAsync();
+""",
+                     """    Gow3Stats::WaitTimer timer{Gow3Stats::copy_threads_wait_ns};
+    static const bool checkpoint = [] {
+        const char* value = std::getenv("UNCHARTED_HOST_COPY_CHECKPOINT");
+        return value && value[0] == '1';
+    }();
+    // A submit has already synchronized command recording, so its uploads are all queued.
+    // Callers that need to quiesce the pool, such as page protection, keep the full drain.
+    if (submitting && checkpoint) {
+        Gow3Copy::WaitAsyncThroughIssued();
+    } else {
+        Gow3Copy::WaitAsync();
+    }
+"""),
+            ('"UNCHARTED_HOST_COPY_KICK_COUNT"',
+             """    if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024) {
+        return;
+    }
+""",
+             """    if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024) {
+        // Copy commands are small, even when they reference substantial guest uploads.
+        // Let an idle recorder start these batches before a fence forces the chunk out.
+        static const u64 copy_kick_count = [] {
+            const char* value = std::getenv("UNCHARTED_HOST_COPY_KICK_COUNT");
+            if (!value || value[0] < '1' || value[0] > '9') {
+                return u64{0};
+            }
+            char* end = nullptr;
+            const auto count = std::strtoull(value, &end, 10);
+            return end && *end == '\\0' && count <= 1024 ? static_cast<u64>(count) : u64{0};
+        }();
+        if (!copy_kick_count || queued_chunks.load(std::memory_order_acquire) != 0) {
+            return;
+        }
+        const u64 done = host_copies_done.load(std::memory_order_acquire);
+        if (host_copies_issued < done || host_copies_issued - done < copy_kick_count) {
+            return;
+        }
+    }
+""")],
+    }
+    updates = {}
+    for path, replacements in edits.items():
+        original = updated = path.read_text(encoding="utf-8")
+        for marker, anchor, replacement in replacements:
+            if marker not in updated:
+                updated = _uc_once(updated, anchor, replacement, f"host-copy checkpoint in {path.name}")
+        if updated != original:
+            updates[path] = updated
+    for path, updated in updates.items():
+        path.write_text(updated, encoding="utf-8")
+
+
+def patch_host_copy_completion_wait(root: Path) -> None:
+    """Let the submitting thread park briefly without competing with the upload recorder."""
+    renderer = root / "shadps4/video_core/renderer_vulkan"
+    header = renderer / "vk_scheduler.h"
+    scheduler = renderer / "vk_scheduler.cpp"
+    header_text = header.read_text(encoding="utf-8")
+    scheduler_text = scheduler.read_text(encoding="utf-8")
+    marker = "static bool ParkOnHostCopyCompletion()"
+    if marker not in header_text:
+        anchor = """    /// Runs `copy` on the recording thread in order with the commands (the thread spins for
+    /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
+    template <typename Func>
+    void RecordHostCopy(Func&& copy) {
+"""
+        header_text = _uc_once(header_text, anchor, """    static bool ParkOnHostCopyCompletion() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("UNCHARTED_HOST_COPY_PARK");
+            return value && value[0] == '1';
+        }();
+        return enabled;
+    }
+
+""" + anchor, "host copy completion switch")
+        old = "            host_copies_done.store(seq, std::memory_order_release);\n"
+        header_text = _uc_once(header_text, old, old + """            if (ParkOnHostCopyCompletion()) {
+                host_copies_done.notify_all();
+            }
+""", "host copy completion notification")
+    if "host_copies_done.wait(done," not in scheduler_text:
+        old = """        while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+            std::this_thread::yield();
+        }
+"""
+        new = """        if (ParkOnHostCopyCompletion()) {
+            const u64 target = host_copies_issued;
+            u64 done = host_copies_done.load(std::memory_order_acquire);
+            while (done < target) {
+                host_copies_done.wait(done, std::memory_order_acquire);
+                done = host_copies_done.load(std::memory_order_acquire);
+            }
+        } else {
+            while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+                std::this_thread::yield();
+            }
+        }
+"""
+        scheduler_text = _uc_once(scheduler_text, old, new, "host copy completion wait")
+    for path, updated in ((header, header_text), (scheduler, scheduler_text)):
+        if path.read_text(encoding="utf-8") != updated:
+            path.write_text(updated, encoding="utf-8")
+
+
+def patch_uncharted_compute_math(root: Path) -> None:
+    """Allow a cache-isolated compute contraction test and report the active math policy."""
+    base = root / "shadps4"
+    backend = base / "shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp"
+    renderer = base / "video_core/renderer_vulkan"
+    policy = 'const char* relax_compute = std::getenv("UNCHARTED_FAST_COMPUTE_MATH");\n'
+    edits = {
+        backend: [
+            ('"UNCHARTED_FAST_COMPUTE_MATH"', """    if (!PreciseShaderMath() && ctx.sw_stage == SwStage::Fragment) {
+""", """    static const bool fast_compute_math = [] {
+        """ + policy + """        return relax_compute && relax_compute[0] == '1';
+    }();
+    if (!PreciseShaderMath() &&
+        (ctx.sw_stage == SwStage::Fragment ||
+         (fast_compute_math && ctx.sw_stage == SwStage::Compute))) {
+""")],
+        renderer / "vk_pipeline_serialization.cpp": [
+            ('"UNCHARTED_FAST_COMPUTE_MATH"', """    const u32 base = use_precise_math ? (use_exact_degamma ? 14u : 13u)
+                                      : (use_exact_degamma ? 12u : 11u);
+""", """    """ + policy + """    const bool use_fast_compute_math = relax_compute && relax_compute[0] == '1';
+    const u32 base = use_precise_math ? (use_exact_degamma ? 14u : 13u)
+                   : use_fast_compute_math ? (use_exact_degamma ? 16u : 15u)
+                                           : (use_exact_degamma ? 12u : 11u);
+""")],
+        renderer / "vk_pipeline_cache.cpp": [
+            ('"GPU shader math:', "    profile = Shader::Profile{\n", """    if (instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp) {
+        """ + policy + """        std::printf("GPU shader math: KosmicKrisp preserve modes %s, compute contraction %s\\n",
+                    fast_shader_math ? "off" : "on",
+                    fast_shader_math && relax_compute && relax_compute[0] == '1' ? "allowed"
+                                                                                : "protected");
+    }
+    profile = Shader::Profile{
+""")],
+    }
+    updates = {}
+    for path, replacements in edits.items():
+        original = updated = path.read_text(encoding="utf-8")
+        for marker, anchor, replacement in replacements:
+            if marker not in updated:
+                updated = _uc_once(updated, anchor, replacement, f"shader math in {path.name}")
+        if original != updated:
+            updates[path] = updated
+    for path, updated in updates.items():
+        path.write_text(updated, encoding="utf-8")
+
+
+def patch_videoout_flip_mode_logging(root: Path) -> None:
+    """Report the game's recurring mode 2 once per process."""
+    path = root / "shadps4/core/libraries/videoout/video_out.cpp"
+    text = path.read_text(encoding="utf-8")
+    if "mode_two_reported" in text:
+        return
+    if "#include <atomic>" not in text:
+        old = '#include "common/assert.h"\n'
+        text = _uc_once(text, old, "#include <atomic>\n\n" + old, "videoout atomic include")
+    old = """    if (flipMode != 1) {
+        LOG_WARNING(Lib_VideoOut, "flipmode = {}", flipMode);
+    }
+"""
+    new = """    static std::atomic_flag mode_two_reported{};
+    if (flipMode == 2) {
+        // The driver submits this mode through its ordinary path every frame.
+        if (!mode_two_reported.test(std::memory_order_relaxed) &&
+            !mode_two_reported.test_and_set(std::memory_order_relaxed)) {
+            LOG_WARNING(Lib_VideoOut, "flipmode = 2 (reported once)");
+        }
+    } else if (flipMode != 1) {
+        LOG_WARNING(Lib_VideoOut, "flipmode = {}", flipMode);
+    }
+"""
+    path.write_text(_uc_once(text, old, new, "videoout flip mode warning"), encoding="utf-8")
+
+
+def patch_uncharted_render_visibility(root: Path) -> None:
+    """Publish scalar-copy writes and synchronize both kinds of presentation shader reads."""
+    renderer = root / "shadps4/video_core/renderer_vulkan"
+    presenter = renderer / "vk_presenter.cpp"
+    shader = renderer / "vk_shader_hle.cpp"
+    present_text = presenter.read_text(encoding="utf-8")
+    shader_text = shader.read_text(encoding="utf-8")
+    prior_present, prior_shader = present_text, shader_text
+    old = """        runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eFragmentShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    }
+    expected_ratio ="""
+    new = """        // FSR and RCAS can sample this image in compute before the fragment pass.
+        runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eFragmentShader |
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    }
+    expected_ratio ="""
+    if new not in present_text:
+        present_text = _uc_once(present_text, old, new, "present image read dependency")
+    old = """    if (!memory->TryWriteBacking(dst.base_address, staging.data(), size)) {
+        return false;
+    }
+    buffer_cache.InvalidateMemory(dst.base_address, size, true);
+"""
+    new = """    if (!memory->TryWriteBacking(dst.base_address, staging.data(), size)) {
+        return false;
+    }
+    // The draw pipe may otherwise reuse a constant-ring snapshot from before this HLE write.
+    Gow3Stats::guest_write_generation.fetch_add(1, std::memory_order_release);
+    buffer_cache.InvalidateMemory(dst.base_address, size, true);
+"""
+    if new not in shader_text:
+        if '#include "gow3_toggles.h"' not in shader_text:
+            include = '#include "video_core/uncharted_sync_trace.h"\n'
+            shader_text = _uc_once(shader_text, include, include + '#include "gow3_toggles.h"\n',
+                                   "scalar copy stats include")
+        shader_text = _uc_once(shader_text, old, new, "publish scalar copy write")
+    if present_text != prior_present:
+        presenter.write_text(present_text, encoding="utf-8")
+    if shader_text != prior_shader:
+        shader.write_text(shader_text, encoding="utf-8")
+
+
+def patch_capture_targets_only(root: Path) -> None:
+    """Reserve image dump slots for pass targets during pixel attribution."""
+    path = root / "shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp"
+    text = path.read_text(encoding="utf-8")
+    if '"GOW3_CAPTURE_TARGETS_ONLY"' in text:
+        return
+    old = '''    static const bool enabled = std::getenv("GOW3_CAPTURE_DUMP_IMAGES") != nullptr;
+    if (!enabled || !FrameCapture::IsRecording()) {
+'''
+    new = '''    static const bool enabled = std::getenv("GOW3_CAPTURE_DUMP_IMAGES") != nullptr;
+    static const bool targets_only = [] {
+        const char* value = std::getenv("GOW3_CAPTURE_TARGETS_ONLY");
+        return value && value[0] == '1';
+    }();
+    if (!enabled || (targets_only && pass < 0) || !FrameCapture::IsRecording()) {
+'''
+    path.write_text(_uc_once(text, old, new, "capture pass targets only"), encoding="utf-8")
+
+
+def patch_u2_compute_packet_drain(root: Path) -> None:
+    """Let compute-ring padding and queue-local state updates run ahead of recording."""
+    path = root / "shadps4/video_core/amdgpu/liverpool.cpp"
+    text = path.read_text(encoding="utf-8")
+    if '"UNCHARTED_COMPUTE_PACKET_DRAIN"' in text:
+        return
+    start = "Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {"
+    if text.count(start) != 1:
+        raise SystemExit(f"Expected one compute ring entry point in {path}")
+    prefix, body = text.split(start, 1)
+    loop = """    while (!acb.empty()) {
+        ProcessCommands();
+        if (rasterizer) {
+            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute); // gow3: compute work uses the caches
+        }
+"""
+    body = _uc_once(body, loop, """    static const bool skip_local_drain = [] {
+        const char* value = std::getenv("UNCHARTED_COMPUTE_PACKET_DRAIN");
+        return value && value[0] == '1';
+    }();
+    while (!acb.empty()) {
+        ProcessCommands();
+        if (rasterizer && !skip_local_drain) {
+            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute);
+        }
+""", "compute ring drain position")
+    opcode = "        const PM4ItOpcode opcode = header->type3.opcode;\n"
+    body = _uc_once(body, opcode, opcode + """
+        if (rasterizer && skip_local_drain) {
+            // Submitted dispatches own snapshots of their ComputeProgram. Only this queue's
+            // private registers and side-effect-free packets can advance while they record.
+            bool local = opcode == PM4ItOpcode::Nop || opcode == PM4ItOpcode::AcquireMem ||
+                         opcode == PM4ItOpcode::EventWrite;
+            if (opcode == PM4ItOpcode::SetShReg && header->type3.NumWords() >= 2) {
+                const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+                const u32 offset = set_data->reg_offset;
+                const u32 words = header->type3.NumWords() - 1;
+                constexpr u32 first = 0x200;
+                constexpr u32 end = first + sizeof(ComputeProgram) / sizeof(u32);
+                local = offset >= first && offset < end && words <= end - offset;
+            }
+            if (!local) {
+                rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute);
+            }
+        }
+""", "compute ring local packet check")
+    path.write_text(prefix + start + body, encoding="utf-8")
+
+
+def patch_u2_dense_migration_queue(root: Path) -> None:
+    """Experiment with a queue dependency before copying dense GPU arenas."""
+    path = root / "shadps4/video_core/buffer_cache/buffer_cache.cpp"
+    text = path.read_text(encoding="utf-8")
+    if '"UNCHARTED_DENSE_MIGRATION_QUEUE"' in text:
+        return
+    old = """        scheduler.Finish();
+        if (uncharted_trace_this_migration) {
+            std::fprintf(stderr,
+                         "[uncharted-dense-arena] migration=%u first-finish=end tick=%llu\\n",
+"""
+    new = """        static const bool queue_migration = [] {
+            const char* value = std::getenv("UNCHARTED_DENSE_MIGRATION_QUEUE");
+            return value && value[0] == '1';
+        }();
+        if (queue_migration) {
+            // BDA shader accesses need a global dependency because they may bypass buffer
+            // tracking. The copy and page-table update run on the same graphics queue.
+            scheduler.EndRendering();
+            runtime.FlushBarriers();
+            scheduler.Record([](vk::CommandBuffer cmdbuf) {
+                const vk::MemoryBarrier2 barrier{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+                    .dstAccessMask = vk::AccessFlagBits2::eTransferRead |
+                                     vk::AccessFlagBits2::eTransferWrite,
+                };
+                const vk::DependencyInfo dependency{
+                    .memoryBarrierCount = 1,
+                    .pMemoryBarriers = &barrier,
+                };
+                cmdbuf.pipelineBarrier2(dependency);
+            });
+        } else {
+            scheduler.Finish();
+        }
+        if (uncharted_trace_this_migration) {
+            std::fprintf(stderr,
+                         "[uncharted-dense-arena] migration=%u first-stage=%s tick=%llu\\n",
+                         uncharted_dense_trace_index + 1,
+                         queue_migration ? "barrier-recorded" : "waited",
+                         static_cast<unsigned long long>(scheduler.CurrentTick()));
+            std::fflush(stderr);
+        }
+"""
+    old += """                         uncharted_dense_trace_index + 1,
+                         static_cast<unsigned long long>(scheduler.CurrentTick()));
+            std::fflush(stderr);
+        }
+"""
+    path.write_text(_uc_once(text, old, new, "dense migration queue dependency"), encoding="utf-8")
+
+
+def patch_u2_small_readback_event_profile(root: Path) -> None:
+    """Separate guest-visible completion events from marker-only readbacks in sync profiles."""
+    path = root / "shadps4/video_core/amdgpu/liverpool.cpp"
+    text = path.read_text(encoding="utf-8")
+    if '"small_eop:GuestVisible"' in text:
+        return
+    old = """    rasterizer.ReadBackSmallWrittenBuffers();
+    UnchartedCoalesce::End([&rasterizer] { rasterizer.Finish(); });
+"""
+    new = """    {
+        const bool visible = eop.data_sel.Value() != DataSelect::None ||
+                             eop.int_sel.Value() != InterruptSelect::None;
+        UnchartedSync::Scope sync_scope{false, visible ? "small_eop:GuestVisible" :
+                                                         "small_eop:MarkerOnly"};
+        rasterizer.ReadBackSmallWrittenBuffers();
+    }
+    UnchartedCoalesce::End([&rasterizer] { rasterizer.Finish(); });
+"""
+    path.write_text(_uc_once(text, old, new, "small readback event profile"), encoding="utf-8")
+
+
+def patch_u2_mapped_buffer_readback(root: Path) -> None:
+    """Read mapped UMA arenas directly after the existing blocking completion."""
+    path = root / "shadps4/video_core/buffer_cache/buffer_cache.cpp"
+    text = path.read_text(encoding="utf-8")
+    if '"UNCHARTED_MAPPED_BUFFER_READBACK"' in text:
+        return
+    old = """    const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
+    for (auto& copy : copies) {
+        copy.dstOffset += download.offset;
+    }
+    runtime.CopyBuffer(arena, download.buffer, copies);
+    const bool coalesced = UnchartedCoalesce::Active();
+    const auto write_back = [this, arena_base, device_addr, size, download, copies, coalesced] {
+    download.buffer->Invalidate(download.offset, download.size);
+    bool written_back = true;
+    for (const auto& copy : copies) {
+        const VAddr dst_addr = arena_base + copy.srcOffset;
+        if (!memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
+                                     copy.size)) {
+"""
+    new = """    const bool coalesced = UnchartedCoalesce::Active();
+    static const bool mapped_readback = [] {
+        const char* value = std::getenv("UNCHARTED_MAPPED_BUFFER_READBACK");
+        return value && value[0] == '1';
+    }();
+    // A direct read keeps the same synchronous writeback and tracker semantics. Deferred
+    // batches still need staging to preserve the bytes across subsequent commands.
+    const bool direct = mapped_readback && !coalesced && !arena->mapped_data.empty() &&
+                        std::ranges::all_of(copies, [arena](const vk::BufferCopy& copy) {
+                            return copy.srcOffset <= arena->mapped_data.size() &&
+                                   copy.size <= arena->mapped_data.size() - copy.srcOffset;
+                        });
+    Vulkan::StagingBufferRef download{};
+    if (direct) {
+        scheduler.EndRendering();
+        runtime.FlushBarriers();
+        scheduler.Record([](vk::CommandBuffer cmdbuf) {
+            const vk::MemoryBarrier2 barrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+            };
+            const vk::DependencyInfo info{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+            cmdbuf.pipelineBarrier2(info);
+        });
+    } else {
+        download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
+        for (auto& copy : copies) {
+            copy.dstOffset += download.offset;
+        }
+        runtime.CopyBuffer(arena, download.buffer, copies);
+    }
+    const auto write_back = [this, arena, arena_base, device_addr, size, download, copies,
+                             coalesced, direct] {
+    if (!direct) {
+        download.buffer->Invalidate(download.offset, download.size);
+    }
+    bool written_back = true;
+    for (const auto& copy : copies) {
+        const VAddr dst_addr = arena_base + copy.srcOffset;
+        const u8* source;
+        if (direct) {
+            // Invalidate only synchronizes mapped memory. It does not mutate Buffer state.
+            const_cast<Buffer*>(arena)->Invalidate(copy.srcOffset, copy.size);
+            source = arena->mapped_data.data() + copy.srcOffset;
+        } else {
+            source = download.mapped + (copy.dstOffset - download.offset);
+        }
+        if (!memory->TryWriteBacking(dst_addr, source, copy.size)) {
+"""
+    text = _uc_once(text, old, new, "mapped GPU buffer readback")
+    old = """    scheduler.Finish();
+    write_back();
+}
+
+namespace {
+// gow3: GOW3_BUFFER_STATS=1"""
+    new = """    if (direct) {
+        UnchartedSync::Scope scope{false, "buffer:MappedDownload"};
+        scheduler.Finish();
+        write_back();
+        return;
+    }
+    scheduler.Finish();
+    write_back();
+}
+
+namespace {
+// gow3: GOW3_BUFFER_STATS=1"""
+    path.write_text(_uc_once(text, old, new, "mapped GPU buffer timing"), encoding="utf-8")
+
+
+# UNCHARTED_ASYNC_SMALL_READBACK (opt-in, default off): asynchronous, gated landing of the small
+# GPU-written readbacks. See patch_async_small_readback.
+UA_H_READ_OLD = "    void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);\n"
+UA_H_READ_NEW = UA_H_READ_OLD + r'''
+    /// UNCHARTED_ASYNC_SMALL_READBACK (default off): copies the GPU-dirty bytes of a small range into
+    /// a retained staging slice without waiting for the GPU. The landing worker writes them to guest
+    /// memory once the copy's tick completes. False: the caller takes the synchronous ReadMemory path.
+    bool DeferGuestCopy(VAddr device_addr, u64 size);
+    /// True while landings or gated end-of-pipe labels are queued on the landing worker.
+    [[nodiscard]] bool LandingsBusy() const;
+    /// Waits for every queued landing and gated label, then reaps the landings on this thread.
+    void DrainLandings();
+    /// Gated end-of-pipe labels: reserve before the host copies that precede them finish, then push.
+    void ReserveGatedLabel();
+    void PushGatedLabel(std::function<void()> label);
+'''
+UA_H_PRIV_OLD = "    void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);\n"
+UA_H_PRIV_NEW = UA_H_PRIV_OLD + r'''    struct UnchartedLanding;
+    void ReapLandings();
+    std::shared_ptr<UnchartedLanding> uncharted_landing;
+'''
+UA_H_INC_OLD = "#include <deque>\n"
+UA_H_INC_NEW = UA_H_INC_OLD + "#include <functional>\n#include <memory>\n"
+
+UA_CPP_DTOR_OLD = "BufferCache::~BufferCache() = default;\n"
+UA_CPP_DTOR_NEW = "BufferCache::~BufferCache() {\n    DrainLandings(); // UNCHARTED_ASYNC_SMALL_READBACK: the worker stops before the members go\n}\n"
+
+UA_CPP_DOWNLOAD_OLD = ("void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {\n"
+                       "    UnchartedSync::Scope sync_scope{false, \"buffer:DownloadMemory\"};\n")
+UA_CPP_DOWNLOAD_NEW = r'''// UNCHARTED_ASYNC_SMALL_READBACK (opt-in, default off): small GPU-written ranges are copied into a
+// retained host-visible staging slice without waiting for the GPU (DeferGuestCopy). A landing worker
+// waits for each copy's timeline tick and writes the bytes to guest memory in FIFO order. The
+// end-of-pipe labels queued behind the landings (Rasterizer::QueueGatedLabel) are published by the
+// same worker, so the guest never sees a label before its bytes. Every other path stays synchronous:
+// DownloadMemory drains the queue first, so a stale landing cannot overwrite a newer write-back.
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+struct BufferCache::UnchartedLanding {
+    struct Landing {
+        u64 tick{};
+        VAddr device_addr{};
+        u64 size{};
+        VAddr arena_base{};
+        Vulkan::StagingBufferRef ref{};
+        boost::container::small_vector<vk::BufferCopy, 1> copies;
+        std::atomic<u32> state{0}; // 0 in flight, 1 landed, 2 landed with a failed write-back
+    };
+    struct Work {
+        std::shared_ptr<Landing> landing;
+        std::function<void()> label;
+    };
+
+    UnchartedLanding(Vulkan::Scheduler& scheduler_, Core::MemoryManager* memory_)
+        : scheduler{scheduler_}, memory{memory_}, worker{[this] { Run(); }} {}
+
+    ~UnchartedLanding() {
+        {
+            std::scoped_lock lk{mutex};
+            stop = true;
+        }
+        cv.notify_all();
+        worker.join();
+    }
+
+    [[nodiscard]] bool Busy() const {
+        std::scoped_lock lk{mutex};
+        return pending != 0;
+    }
+
+    void Reserve() {
+        std::scoped_lock lk{mutex};
+        ++pending;
+    }
+
+    void Push(Work item, bool reserved) {
+        {
+            std::scoped_lock lk{mutex};
+            if (!reserved) {
+                ++pending;
+            }
+            work.push_back(std::move(item));
+        }
+        cv.notify_one();
+    }
+
+    void WaitIdle() {
+        std::unique_lock lk{mutex};
+        done_cv.wait(lk, [this] { return pending == 0; });
+    }
+
+    void Land(Landing& landing) {
+        {
+            UnchartedSync::Scope sync_scope{true, "landing:wait"};
+            scheduler.WaitLanding(landing.tick);
+        }
+        landing.ref.Invalidate();
+        bool written = true;
+        for (const auto& copy : landing.copies) {
+            if (!memory->TryWriteBacking(landing.arena_base + copy.srcOffset,
+                                         landing.ref.mapped + (copy.dstOffset - landing.ref.offset),
+                                         copy.size)) {
+                written = false;
+            }
+        }
+        landing.state.store(written ? 1u : 2u, std::memory_order_release);
+    }
+
+    void Run() {
+        for (;;) {
+            Work item;
+            {
+                std::unique_lock lk{mutex};
+                cv.wait(lk, [this] { return stop || !work.empty(); });
+                if (work.empty()) {
+                    return;
+                }
+                item = std::move(work.front());
+                work.pop_front();
+            }
+            if (item.landing) {
+                Land(*item.landing);
+            } else if (item.label) {
+                // The landed bytes precede the label in memory order (the guest acquires the label).
+                std::atomic_thread_fence(std::memory_order_release);
+                item.label();
+            }
+            {
+                std::scoped_lock lk{mutex};
+                --pending;
+            }
+            done_cv.notify_all();
+        }
+    }
+
+    Vulkan::Scheduler& scheduler;
+    Core::MemoryManager* memory;
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    std::condition_variable done_cv;
+    std::deque<Work> work;     // guarded by mutex
+    u64 pending{0};            // queued landings, labels and reserved labels; guarded by mutex
+    bool stop{false};          // guarded by mutex
+    /// Draw-thread state only: landings awaiting reap, in submission order.
+    std::deque<std::shared_ptr<Landing>> inflight;
+    std::thread worker;
+};
+
+namespace {
+bool UnchartedAsyncSmallReadback() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("UNCHARTED_ASYNC_SMALL_READBACK");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+} // namespace
+
+bool BufferCache::DeferGuestCopy(VAddr device_addr, u64 size) {
+    if (!UnchartedAsyncSmallReadback() || size == 0 || size > 64) {
+        return false;
+    }
+    UnchartedSync::Scope sync_scope{false, "landing:defer"};
+    if (!uncharted_landing) {
+        uncharted_landing = std::make_shared<UnchartedLanding>(scheduler, memory);
+    }
+    ReapLandings();
+    if (uncharted_landing->inflight.size() >= 32 || IsRegionCpuModified(device_addr, size)) {
+        return false;
+    }
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    const Buffer* arena = GetArena(first_block, last_block);
+    const VAddr arena_base = arena->cpu_addr;
+    if (device_addr < arena_base || device_addr + size > arena_base + arena->size_bytes) {
+        return false;
+    }
+    boost::container::small_vector<vk::BufferCopy, 1> copies;
+    u64 total_size_bytes = 0;
+    memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 range_size) {
+        const auto add_download = [&](VAddr start, VAddr end) {
+            const u64 new_offset = start - arena_base;
+            const u64 new_size = end - start;
+            copies.push_back(vk::BufferCopy{
+                .srcOffset = new_offset,
+                .dstOffset = total_size_bytes,
+                .size = new_size,
+            });
+            constexpr u64 align = 64ULL;
+            constexpr u64 mask = ~(align - 1ULL);
+            total_size_bytes += (new_size + align - 1) & mask;
+        };
+        gpu_modified_ranges.ForEachInRange(address, range_size, add_download);
+        gpu_modified_ranges.Subtract(address, range_size);
+    });
+    if (total_size_bytes == 0) {
+        return true;
+    }
+    auto landing = std::make_shared<UnchartedLanding::Landing>();
+    // Deferred: the slice is not reused until FreeDeferred, which ReapLandings calls after the landing.
+    landing->ref = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 0, true);
+    for (auto& copy : copies) {
+        copy.dstOffset += landing->ref.offset;
+    }
+    runtime.CopyBuffer(arena, landing->ref.buffer, copies);
+    landing->tick = scheduler.SubmitForLanding();
+    landing->device_addr = device_addr;
+    landing->size = size;
+    landing->arena_base = arena_base;
+    landing->copies.assign(copies.begin(), copies.end());
+    uncharted_landing->inflight.push_back(landing);
+    uncharted_landing->Push(UnchartedLanding::Work{landing, {}}, false);
+    return true;
+}
+
+void BufferCache::ReapLandings() {
+    if (!uncharted_landing) {
+        return;
+    }
+    auto& flight = uncharted_landing->inflight;
+    while (!flight.empty()) {
+        const auto& landing = *flight.front();
+        const u32 state = landing.state.load(std::memory_order_acquire);
+        if (state == 0) {
+            break;
+        }
+        if (state == 1) {
+            memory_tracker->UnmarkRegionAsGpuModified(landing.device_addr, landing.size);
+        } else {
+            // A write-back failed: the range stays GPU-modified for the next download (item 15).
+            for (const auto& copy : landing.copies) {
+                gpu_modified_ranges.Add(landing.arena_base + copy.srcOffset, copy.size);
+            }
+        }
+        staging_pool.FreeDeferred(landing.ref);
+        flight.pop_front();
+    }
+}
+
+bool BufferCache::LandingsBusy() const {
+    return uncharted_landing && uncharted_landing->Busy();
+}
+
+void BufferCache::DrainLandings() {
+    if (!uncharted_landing) {
+        return;
+    }
+    {
+        UnchartedSync::Scope sync_scope{true, "landing:drain"};
+        uncharted_landing->WaitIdle();
+    }
+    ReapLandings();
+}
+
+void BufferCache::ReserveGatedLabel() {
+    if (!uncharted_landing) {
+        uncharted_landing = std::make_shared<UnchartedLanding>(scheduler, memory);
+    }
+    uncharted_landing->Reserve();
+}
+
+void BufferCache::PushGatedLabel(std::function<void()> label) {
+    uncharted_landing->Push(UnchartedLanding::Work{nullptr, std::move(label)}, true);
+}
+
+void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
+    UnchartedSync::Scope sync_scope{false, "buffer:DownloadMemory"};
+    if (LandingsBusy()) {
+        DrainLandings();
+    }
+'''
+UA_SCHED_OLD = "    void Finish(std::source_location caller = std::source_location::current());\n"
+UA_SCHED_NEW = UA_SCHED_OLD + r'''    /// UNCHARTED_ASYNC_SMALL_READBACK: submits the recorded work without waiting; returns its tick.
+    [[nodiscard]] u64 SubmitForLanding() {
+        const u64 tick = CurrentTick();
+        SubmitInfo info{};
+        SubmitExecution(info);
+        return tick;
+    }
+    /// UNCHARTED_ASYNC_SMALL_READBACK: waits for a submitted tick; callable from any thread.
+    void WaitLanding(u64 tick) {
+        work_semaphore.Wait(tick);
+    }
+'''
+UA_RAST_H_OLD = "    void ReadBackSmallWrittenBuffers();\n"
+UA_RAST_H_NEW = UA_RAST_H_OLD + r'''    /// UNCHARTED_ASYNC_SMALL_READBACK (default off): end-of-pipe labels queue behind pending landings.
+    [[nodiscard]] bool LandingsBusy() const {
+        return buffer_cache.LandingsBusy();
+    }
+    void QueueGatedLabel(std::function<void()> label) {
+        buffer_cache.ReserveGatedLabel();
+        SignalAfterHostCopies([this, label = std::move(label)]() mutable {
+            buffer_cache.PushGatedLabel(std::move(label));
+        });
+    }
+'''
+UA_RAST_CPP_OLD = ("        if (buffer_cache.IsRegionGpuModified(address, size)) {\n"
+                   "            UnchartedSync::Scope sync_scope{false, \"small_written:ReadMemory\"};\n")
+UA_RAST_CPP_NEW = ("        if (buffer_cache.IsRegionGpuModified(address, size)) {\n"
+                   "            if (buffer_cache.DeferGuestCopy(address, size)) {\n"
+                   "                continue;\n"
+                   "            }\n"
+                   "            UnchartedSync::Scope sync_scope{false, \"small_written:ReadMemory\"};\n")
+UA_LIVERPOOL_OLD = "    UnchartedCoalesce::End([&rasterizer] { rasterizer.Finish(); });\n"
+UA_LIVERPOOL_NEW = UA_LIVERPOOL_OLD + r'''    // UNCHARTED_ASYNC_SMALL_READBACK: while landings are queued the label waits for them, in order.
+    if (rasterizer.LandingsBusy()) {
+        rasterizer.QueueGatedLabel([eop] { SignalEop(eop); });
+        return;
+    }
+'''
+
+
+def patch_async_small_readback(root: Path) -> None:
+    """UNCHARTED_ASYNC_SMALL_READBACK (default off): small GPU-written readbacks land asynchronously,
+    and the end-of-pipe label waits for the landings (see DeferGuestCopy in buffer_cache.cpp)."""
+    buffer_h = root / "shadps4/video_core/buffer_cache/buffer_cache.h"
+    buffer_cpp = root / "shadps4/video_core/buffer_cache/buffer_cache.cpp"
+    sched_h = root / "shadps4/video_core/renderer_vulkan/vk_scheduler.h"
+    rast_h = root / "shadps4/video_core/renderer_vulkan/vk_rasterizer.h"
+    rast_cpp = root / "shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp"
+    liverpool = root / "shadps4/video_core/amdgpu/liverpool.cpp"
+    text = buffer_h.read_text(encoding="utf-8")
+    if "DeferGuestCopy" not in text:
+        text = _uc_once(text, UA_H_INC_OLD, UA_H_INC_NEW, "buffer_cache.h includes")
+        text = _uc_once(text, UA_H_READ_OLD, UA_H_READ_NEW, "buffer_cache.h public API")
+        text = _uc_once(text, UA_H_PRIV_OLD, UA_H_PRIV_NEW, "buffer_cache.h landing state")
+        buffer_h.write_text(text, encoding="utf-8")
+    text = buffer_cpp.read_text(encoding="utf-8")
+    if "DrainLandings();" not in text:
+        text = _uc_once(text, UA_CPP_DTOR_OLD, UA_CPP_DTOR_NEW, "buffer_cache.cpp destructor")
+        text = _uc_once(text, UA_CPP_DOWNLOAD_OLD, UA_CPP_DOWNLOAD_NEW, "buffer_cache.cpp landing block")
+        buffer_cpp.write_text(text, encoding="utf-8")
+    text = sched_h.read_text(encoding="utf-8")
+    if "SubmitForLanding" not in text:
+        text = _uc_once(text, UA_SCHED_OLD, UA_SCHED_NEW, "vk_scheduler.h landing submit")
+        sched_h.write_text(text, encoding="utf-8")
+    text = rast_h.read_text(encoding="utf-8")
+    if "QueueGatedLabel" not in text:
+        text = _uc_once(text, UA_RAST_H_OLD, UA_RAST_H_NEW, "vk_rasterizer.h gated labels")
+        rast_h.write_text(text, encoding="utf-8")
+    text = rast_cpp.read_text(encoding="utf-8")
+    if "DeferGuestCopy" not in text:
+        text = _uc_once(text, UA_RAST_CPP_OLD, UA_RAST_CPP_NEW, "vk_rasterizer.cpp small readback")
+        rast_cpp.write_text(text, encoding="utf-8")
+    text = liverpool.read_text(encoding="utf-8")
+    if "rasterizer.QueueGatedLabel" not in text:
+        text = _uc_once(text, UA_LIVERPOOL_OLD, UA_LIVERPOOL_NEW, "liverpool.cpp EOP gate")
+        liverpool.write_text(text, encoding="utf-8")
+    print("async small readback applied")
+
+
+
+def patch_uma_alias(root: Path) -> None:
+    """GOW3_UMA_ALIAS=1 (default off): dense buffer arenas import their guest range as memory.
+
+    Each arena's VkDeviceMemory is VK_EXT_external_memory_host over base + guest, where base is
+    published by the runtime through the optional export gow3gpu_set_guest_host_base. Aliased
+    arenas skip upload copies and the migration copy between two aliased handles; downloads,
+    tracking and the BDA table are unchanged. Idempotent: each file is skipped once its marker
+    is present; exact anchors are required.
+    """
+    edits = {
+        "shadps4/video_core/buffer_cache/buffer.h": ("bool CreateImported(", [
+            (
+                """    void Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
+                VmaAllocationInfo* out_alloc_info);
+
+    void Destroy();
+
+    vk::Device device;
+    vk::Buffer buffer{};
+    vk::DeviceAddress bda_addr{};
+    VmaAllocator allocator;
+    VmaAllocation allocation{};
+};
+""",
+                """    void Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
+                VmaAllocationInfo* out_alloc_info, void* import_host_pointer = nullptr);
+
+    /// gow3 UMA alias: binds a VkBuffer to memory imported from host_pointer. Returns false
+    /// (with nothing left behind) when the import cannot be used.
+    bool CreateImported(vk::BufferCreateInfo& buffer_ci, void* host_pointer, bool with_bda);
+
+    void Destroy();
+
+    vk::Device device;
+    vk::Buffer buffer{};
+    vk::DeviceAddress bda_addr{};
+    VmaAllocator allocator;
+    VmaAllocation allocation{};
+    VkDeviceMemory imported_memory{};
+};
+""",
+            ),
+            (
+                """          allocation{std::exchange(other.allocation, VK_NULL_HANDLE)} {}""",
+                """          allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
+          imported_memory{std::exchange(other.imported_memory, VK_NULL_HANDLE)} {}""",
+            ),
+            (
+                """            allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+""",
+                """            allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+            imported_memory = std::exchange(other.imported_memory, VK_NULL_HANDLE);
+""",
+            ),
+            (
+                """    explicit Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
+                    MemoryType mem_type, std::string_view debug_name = "");
+""",
+                """    explicit Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
+                    MemoryType mem_type, std::string_view debug_name = "",
+                    void* import_host_pointer = nullptr);
+""",
+            ),
+            (
+                """    [[nodiscard]] bool IsInBounds(VAddr addr, u64 size) const noexcept {""",
+                """    /// gow3 UMA alias: the buffer's memory is imported guest memory.
+    [[nodiscard]] bool IsUmaAliased() const noexcept {
+        return uma_aliased;
+    }
+
+    [[nodiscard]] bool IsInBounds(VAddr addr, u64 size) const noexcept {""",
+            ),
+            (
+                """    bool is_coherent{};
+    MemoryType mem_type{MemoryType::DeviceLocal};""",
+                """    bool is_coherent{};
+    bool uma_aliased{};
+    MemoryType mem_type{MemoryType::DeviceLocal};""",
+            ),
+        ]),
+        "shadps4/video_core/buffer_cache/buffer.cpp": ("UniqueBuffer::CreateImported", [
+            (
+                """void UniqueBuffer::Destroy() {
+    if (allocation) {
+        vmaDestroyBuffer(allocator, buffer, allocation);
+    } else if (buffer) {
+        device.destroyBuffer(buffer);
+    }
+""",
+                """void UniqueBuffer::Destroy() {
+    if (allocation) {
+        vmaDestroyBuffer(allocator, buffer, allocation);
+    } else if (buffer) {
+        device.destroyBuffer(buffer);
+    }
+    if (imported_memory != VK_NULL_HANDLE) {
+        // The imported memory is guest RAM: only the Vulkan handle is released.
+        device.freeMemory(vk::DeviceMemory{imported_memory});
+        imported_memory = VK_NULL_HANDLE;
+    }
+""",
+            ),
+            (
+                """void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
+                          VmaAllocationInfo* out_alloc_info) {
+    const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
+    if (mem_type != MemoryType::Sparse) {""",
+                """bool UniqueBuffer::CreateImported(vk::BufferCreateInfo& buffer_ci, void* host_pointer,
+                                  bool with_bda) {
+    // gow3 UMA alias: the device memory imports host memory (guest RAM) for this range.
+    constexpr u64 ImportAlignment = 16ULL * 1024;
+    if (reinterpret_cast<uintptr_t>(host_pointer) % ImportAlignment != 0) {
+        return false;
+    }
+    const VkDevice raw_device = static_cast<VkDevice>(device);
+    const auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const VkBufferCreateInfo create_info = static_cast<VkBufferCreateInfo>(buffer_ci);
+    VkBuffer raw_buffer{};
+    if (dispatch.vkCreateBuffer(raw_device, &create_info, nullptr, &raw_buffer) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements requirements{};
+    dispatch.vkGetBufferMemoryRequirements(raw_device, raw_buffer, &requirements);
+    VkMemoryHostPointerPropertiesEXT host_properties{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+    };
+    const bool host_ok =
+        dispatch.vkGetMemoryHostPointerPropertiesEXT(
+            raw_device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host_pointer,
+            &host_properties) == VK_SUCCESS;
+    const VkPhysicalDeviceMemoryProperties* memory_properties = nullptr;
+    vmaGetMemoryProperties(allocator, &memory_properties);
+    // Prefer a DEVICE_LOCAL type the pointer may be imported into; the buffer must accept it.
+    const u32 candidates = requirements.memoryTypeBits & host_properties.memoryTypeBits;
+    u32 type_index = VK_MAX_MEMORY_TYPES;
+    for (u32 i = 0; host_ok && i < memory_properties->memoryTypeCount; ++i) {
+        if (!(candidates & (1u << i))) {
+            continue;
+        }
+        if (memory_properties->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+            type_index = i;
+            break;
+        }
+        if (type_index == VK_MAX_MEMORY_TYPES) {
+            type_index = i;
+        }
+    }
+    const u64 aligned_size = (buffer_ci.size + ImportAlignment - 1) & ~(ImportAlignment - 1);
+    if (!host_ok || type_index == VK_MAX_MEMORY_TYPES || requirements.size == 0 ||
+        requirements.size > aligned_size) {
+        dispatch.vkDestroyBuffer(raw_device, raw_buffer, nullptr);
+        return false;
+    }
+    VkMemoryAllocateFlagsInfo flags_info{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
+    VkImportMemoryHostPointerInfoEXT import_info{
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .pNext = with_bda ? &flags_info : nullptr,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .pHostPointer = host_pointer,
+    };
+    const VkMemoryAllocateInfo allocate_info{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import_info,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = type_index,
+    };
+    VkDeviceMemory memory{};
+    if (dispatch.vkAllocateMemory(raw_device, &allocate_info, nullptr, &memory) != VK_SUCCESS) {
+        dispatch.vkDestroyBuffer(raw_device, raw_buffer, nullptr);
+        return false;
+    }
+    if (dispatch.vkBindBufferMemory(raw_device, raw_buffer, memory, 0) != VK_SUCCESS) {
+        dispatch.vkFreeMemory(raw_device, memory, nullptr);
+        dispatch.vkDestroyBuffer(raw_device, raw_buffer, nullptr);
+        return false;
+    }
+    buffer = vk::Buffer{raw_buffer};
+    imported_memory = memory;
+    return true;
+}
+
+void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
+                          VmaAllocationInfo* out_alloc_info, void* import_host_pointer) {
+    const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
+    const bool imported =
+        import_host_pointer && CreateImported(buffer_ci, import_host_pointer, with_bda);
+    if (imported) {
+        // The imported VkBuffer is already bound; no VMA allocation exists for it.
+    } else if (mem_type != MemoryType::Sparse) {""",
+            ),
+            (
+                """Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
+               MemoryType mem_type_, std::string_view debug_name)""",
+                """Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
+               MemoryType mem_type_, std::string_view debug_name, void* import_host_pointer)""",
+            ),
+            (
+                """    buffer.Create(buffer_ci, mem_type, &alloc_info);
+""",
+                """    buffer.Create(buffer_ci, mem_type, &alloc_info, import_host_pointer);
+    uma_aliased = buffer.imported_memory != VK_NULL_HANDLE;
+""",
+            ),
+            (
+                """    if (mem_type != MemoryType::Sparse) {
+        VkMemoryPropertyFlags property_flags{};""",
+                """    if (mem_type != MemoryType::Sparse && buffer.allocation) {
+        VkMemoryPropertyFlags property_flags{};""",
+            ),
+        ]),
+        "shadps4/video_core/renderer_vulkan/vk_instance.h": ("uma_alias_import", [
+            (
+                """    bool supports_memory_budget{};
+""",
+                """    bool supports_memory_budget{};
+    bool uma_alias_import{};
+""",
+            ),
+            (
+                """    bool CanReportMemoryUsage() const {
+        return supports_memory_budget;
+    }
+""",
+                """    bool CanReportMemoryUsage() const {
+        return supports_memory_budget;
+    }
+
+    /// gow3 UMA alias: GOW3_UMA_ALIAS=1 and VK_EXT_external_memory_host are both enabled.
+    bool UmaAliasImport() const {
+        return uma_alias_import;
+    }
+""",
+            ),
+        ]),
+        "shadps4/video_core/renderer_vulkan/vk_instance.cpp": ("uma_alias_import = ", [
+            (
+                """    supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+""",
+                """    supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // gow3 UMA alias (GOW3_UMA_ALIAS=1, default off): arena buffers import guest memory.
+    if (const char* uma_alias = std::getenv("GOW3_UMA_ALIAS"); uma_alias && uma_alias[0] == '1') {
+        uma_alias_import = add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
+""",
+            ),
+        ]),
+        "shadps4/video_core/buffer_cache/buffer_cache.cpp": ("gow3gpu_set_guest_host_base", [
+            (
+                """const Buffer* BufferCache::GetDenseArena(u64 first_block, u64 last_block) {
+""",
+                """namespace {
+// gow3 UMA alias: the guest mapping base published by the runtime (guest A is at base + A).
+std::atomic<uintptr_t> g_uma_guest_base{0};
+std::atomic<u64> g_uma_guest_size{0};
+
+bool UmaAliasRequested() {
+    static const bool requested = [] {
+        const char* value = std::getenv("GOW3_UMA_ALIAS");
+        return value && value[0] == '1';
+    }();
+    return requested;
+}
+
+// Host pointer of [guest, guest + size) when the range can be imported exactly (16 KiB units).
+void* UmaHostPointer(u64 guest, u64 size) {
+    constexpr u64 ImportAlignment = 16ULL * 1024;
+    const uintptr_t base = g_uma_guest_base.load(std::memory_order_acquire);
+    const u64 limit = g_uma_guest_size.load(std::memory_order_acquire);
+    if (!base || size == 0 || guest % ImportAlignment != 0 || size % ImportAlignment != 0 ||
+        guest > limit || size > limit - guest) {
+        return nullptr;
+    }
+    const uintptr_t host = base + guest;
+    return host % ImportAlignment == 0 ? reinterpret_cast<void*>(host) : nullptr;
+}
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) int gow3gpu_set_guest_host_base(void* base,
+                                                                              uint64_t size) {
+    if (!base || size == 0) {
+        return -1;
+    }
+    g_uma_guest_size.store(size, std::memory_order_relaxed);
+    g_uma_guest_base.store(reinterpret_cast<uintptr_t>(base), std::memory_order_release);
+    return 0;
+}
+
+const Buffer* BufferCache::GetDenseArena(u64 first_block, u64 last_block) {
+""",
+            ),
+            (
+                """    new_arena->buffer = std::make_unique<Buffer>(
+        instance, start_block << block_shift, range_bytes, MemoryType::DeviceLocal,
+        fmt::format("Dense guest buffer {:#x}:{:#x}", start_block << block_shift, range_bytes));
+""",
+                """    // gow3 UMA alias: this arena's memory is the guest range itself (no copies).
+    void* uma_host = nullptr;
+    if (UmaAliasRequested() && instance.UmaAliasImport()) {
+        uma_host = UmaHostPointer(start_block << block_shift, range_bytes);
+    }
+    new_arena->buffer = std::make_unique<Buffer>(
+        instance, start_block << block_shift, range_bytes, MemoryType::DeviceLocal,
+        fmt::format("Dense guest buffer {:#x}:{:#x}", start_block << block_shift, range_bytes),
+        uma_host);
+    if (uma_host && new_arena->buffer->IsUmaAliased()) {
+        std::fprintf(stderr, "[uc-uma] arena aliased guest=%#llx size=%#llx host=%p\\n",
+                     static_cast<unsigned long long>(start_block << block_shift),
+                     static_cast<unsigned long long>(range_bytes), uma_host);
+        std::fflush(stderr);
+    } else if (UmaAliasRequested()) {
+        static std::atomic<u32> uma_fallback_count{};
+        if (uma_fallback_count.fetch_add(1, std::memory_order_relaxed) < 16) {
+            std::fprintf(stderr,
+                         "[uc-uma] arena not aliased (staged path): guest=%#llx size=%#llx\\n",
+                         static_cast<unsigned long long>(start_block << block_shift),
+                         static_cast<unsigned long long>(range_bytes));
+            std::fflush(stderr);
+        }
+    }
+""",
+            ),
+            (
+                """            const vk::BufferCopy copy{
+                .srcOffset = 0,
+                .dstOffset = (arena->start_block - start_block) << block_shift,""",
+                """            // gow3 UMA alias: both handles are the same guest bytes; nothing to move.
+            if (arena->buffer->IsUmaAliased() && new_arena->buffer->IsUmaAliased()) {
+                continue;
+            }
+            const vk::BufferCopy copy{
+                .srcOffset = 0,
+                .dstOffset = (arena->start_block - start_block) << block_shift,""",
+            ),
+            (
+                """            [&] { src_buffer = UploadCopies(arena, copies, total_size_bytes); });""",
+                """            [&] {
+                // gow3 UMA alias: the arena already is guest memory; the bookkeeping above ran.
+                if (!arena->IsUmaAliased()) {
+                    src_buffer = UploadCopies(arena, copies, total_size_bytes);
+                }
+            });""",
+            ),
+        ]),
+    }
+    for relative, (marker, pairs) in edits.items():
+        path = root / relative
+        source = path.read_text(encoding="utf-8")
+        if marker in source:
+            continue
+        for old, new in pairs:
+            if source.count(old) != 1:
+                raise SystemExit(
+                    f"patch_uma_alias: anchor not unique in {path} (found {source.count(old)})"
+                )
+            source = source.replace(old, new, 1)
+        path.write_text(source, encoding="utf-8")
+
+
+def patch_uma_tick_wait(root: Path) -> None:
+    """GOW3_UMA_ALIAS=1 + GOW3_UMA_TICK_WAIT (default on; 0 disables): aliased downloads skip
+    the staging copy, the write-back and scheduler.Finish(). They wait only for the scheduler tick
+    that last wrote the range, recorded at ObtainBuffer when the range is marked GPU-modified.
+    Ranges without a recorded tick fall back to the old path. Idempotent (marker check)."""
+    header = root / "shadps4/video_core/buffer_cache/buffer_cache.h"
+    cpp = root / "shadps4/video_core/buffer_cache/buffer_cache.cpp"
+    h_src = header.read_text(encoding="utf-8")
+    c_src = cpp.read_text(encoding="utf-8")
+    if "uma_write_ticks" in h_src and "UmaCoveredTick" in c_src:
+        return
+    h_edits = [
+        ("#include <boost/container/small_vector.hpp>\n",
+         "#include <boost/container/small_vector.hpp>\n"
+         "#include <boost/icl/interval_map.hpp>\n"
+         "#include <boost/icl/interval_set.hpp>\n"),
+        ("    RangeSet gpu_modified_ranges;\n",
+         "    RangeSet gpu_modified_ranges;\n"
+         "    /// gow3 UMA tick wait: scheduler tick of the last GPU write to each aliased range.\n"
+         "    boost::icl::interval_map<VAddr, u64> uma_write_ticks;\n"),
+    ]
+    c_edits = [
+        ("void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {\n",
+         r"""namespace {
+// gow3 UMA tick wait (GOW3_UMA_TICK_WAIT, default on; only reached for aliased arenas).
+bool UmaTickWaitEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("GOW3_UMA_TICK_WAIT");
+        return !(value && value[0] == '0');
+    }();
+    return enabled;
+}
+
+struct UmaDownloadStats {
+    std::atomic<u64> downloads{};
+    std::atomic<u64> skipped_finish{};
+    std::atomic<u64> fallback{};
+    std::atomic<u64> blocked{};
+    std::atomic<u64> blocked_ns{};
+};
+UmaDownloadStats g_uma_dl_stats;
+
+void UmaNoteDownload() {
+    const u64 n = g_uma_dl_stats.downloads.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n % 1000 == 0) {
+        std::fprintf(stderr,
+                     "[uc-uma-dl] downloads=%llu skipped_finish=%llu fallback=%llu "
+                     "tick_blocked=%llu blocked_ms=%.1f\n",
+                     static_cast<unsigned long long>(n),
+                     static_cast<unsigned long long>(g_uma_dl_stats.skipped_finish.load()),
+                     static_cast<unsigned long long>(g_uma_dl_stats.fallback.load()),
+                     static_cast<unsigned long long>(g_uma_dl_stats.blocked.load()),
+                     static_cast<double>(g_uma_dl_stats.blocked_ns.load()) / 1e6);
+        std::fflush(stderr);
+    }
+}
+
+// True when [begin, end) is fully covered by recorded writes; tick is raised to the latest one.
+bool UmaCoveredTick(boost::icl::interval_map<VAddr, u64>& writes, VAddr begin, VAddr end,
+                    u64& tick) {
+    using ICL = boost::icl::interval<VAddr>;
+    const auto span = ICL::right_open(begin, end);
+    boost::icl::interval_set<VAddr> covered;
+    boost::icl::interval_set<VAddr> need;
+    need += span;
+    const auto range = writes.equal_range(span);
+    for (auto it = range.first; it != range.second; ++it) {
+        covered += (it->first & span);
+        tick = std::max(tick, it->second);
+    }
+    return covered == need;
+}
+} // namespace
+
+void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
+""",
+         ),
+        ("    if (total_size_bytes == 0) {\n        return;\n    }\n    const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);\n",
+         r"""    if (total_size_bytes == 0) {
+        return;
+    }
+    // gow3 UMA tick wait: the arena is guest memory, so the GPU writes are visible once the
+    // tick that last wrote each range has completed. No staging copy and no full Finish().
+    if (arena->IsUmaAliased() && UmaTickWaitEnabled() && !UnchartedCoalesce::Active()) {
+        UmaNoteDownload();
+        u64 wait_tick = 0;
+        bool covered = true;
+        for (const auto& copy : copies) {
+            const VAddr begin = arena_base + copy.srcOffset;
+            covered = UmaCoveredTick(uma_write_ticks, begin, begin + copy.size, wait_tick) && covered;
+        }
+        if (covered) {
+            if (!scheduler.IsFree(wait_tick)) {
+                UnchartedSync::Scope sync_scope{true, "buffer:uma-tickwait"};
+                const auto start = std::chrono::steady_clock::now();
+                scheduler.Wait(wait_tick);
+                g_uma_dl_stats.blocked.fetch_add(1, std::memory_order_relaxed);
+                g_uma_dl_stats.blocked_ns.fetch_add(
+                    static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count()),
+                    std::memory_order_relaxed);
+            }
+            for (const auto& copy : copies) {
+                const VAddr begin = arena_base + copy.srcOffset;
+                uma_write_ticks.erase(boost::icl::interval<VAddr>::right_open(begin, begin + copy.size));
+            }
+            g_uma_dl_stats.skipped_finish.fetch_add(1, std::memory_order_relaxed);
+            memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+            return;
+        }
+        g_uma_dl_stats.fallback.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
+""",
+         ),
+        ("        gpu_modified_ranges.Add(device_addr, size);\n    }\n",
+         "        gpu_modified_ranges.Add(device_addr, size);\n"
+         "        if (arena->IsUmaAliased()) {\n"
+         "            uma_write_ticks.set({boost::icl::interval<VAddr>::right_open(device_addr, device_addr + size),\n"
+         "                                 scheduler.CurrentTick()});\n"
+         "        }\n    }\n",
+         ),
+    ]
+    for path, source, edits in ((header, h_src, h_edits), (cpp, c_src, c_edits)):
+        for old, new in edits:
+            if source.count(old) != 1:
+                raise SystemExit(f"patch_uma_tick_wait: anchor not unique in {path} ({source.count(old)})")
+            source = source.replace(old, new, 1)
+        path.write_text(source, encoding="utf-8")
+
+
+def patch_uma_trace_dl(root: Path) -> None:
+    """UNCHARTED_TRACE_DL=1 (opt-in): one [uma-dl] line per aliased DownloadMemory with the
+    caller entry point (InvalidateMemory, ReadMemory, ObtainBuffer or other), the 64 KiB guest
+    bucket, size, tick lag, whether the wait blocked, and the wait time. Idempotent (marker)."""
+    cpp = root / "shadps4/video_core/buffer_cache/buffer_cache.cpp"
+    source = cpp.read_text(encoding="utf-8")
+    if "UmaCallerTag" in source:
+        return
+    edits = [
+        ("void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {\n",
+         r"""// UNCHARTED_TRACE_DL=1 (opt-in): names the entry point of an aliased download for [uma-dl].
+bool UmaTraceDl() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("UNCHARTED_TRACE_DL");
+        return value && value[0] == '1';
+    }();
+    return enabled;
+}
+thread_local const char* g_uma_dl_caller = nullptr;
+// Outermost entry point wins; costs one static read when tracing is off.
+struct UmaCallerTag {
+    explicit UmaCallerTag(const char* name) : owner{UmaTraceDl() && g_uma_dl_caller == nullptr} {
+        if (owner) {
+            g_uma_dl_caller = name;
+        }
+    }
+    ~UmaCallerTag() {
+        if (owner) {
+            g_uma_dl_caller = nullptr;
+        }
+    }
+    bool owner;
+};
+
+void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
+    UmaCallerTag uma_tag{"InvalidateMemory"};
+""",
+         ),
+        ("void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {\n",
+         "void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {\n"
+         "    UmaCallerTag uma_tag{\"ReadMemory\"};\n",
+         ),
+        ("                                                        bool is_written, bool is_texel_buffer) {\n",
+         "                                                        bool is_written, bool is_texel_buffer) {\n"
+         "    UmaCallerTag uma_tag{\"ObtainBuffer\"};\n",
+         ),
+        ("        if (covered) {\n            if (!scheduler.IsFree(wait_tick)) {\n",
+         "        if (covered) {\n"
+         "            const bool uma_blocked = !scheduler.IsFree(wait_tick);\n"
+         "            const u64 uma_lag = scheduler.CurrentTick() > wait_tick ? scheduler.CurrentTick() - wait_tick : 0;\n"
+         "            const auto uma_t0 = std::chrono::steady_clock::now();\n"
+         "            if (uma_blocked) {\n",
+         ),
+        ("            for (const auto& copy : copies) {\n                const VAddr begin = arena_base + copy.srcOffset;\n                uma_write_ticks.erase(",
+         "            if (UmaTraceDl()) {\n"
+         "                const VAddr first = arena_base + copies.front().srcOffset;\n"
+         "                std::fprintf(stderr,\n"
+         "                             \"[uma-dl] caller=%s bucket=%#llx size=%llu lag=%llu blocked=%d wait_us=%.1f\\n\",\n"
+         "                             g_uma_dl_caller ? g_uma_dl_caller : \"other\",\n"
+         "                             static_cast<unsigned long long>(first & ~u64{0xFFFF}),\n"
+         "                             static_cast<unsigned long long>(size),\n"
+         "                             static_cast<unsigned long long>(uma_lag), uma_blocked ? 1 : 0,\n"
+         "                             std::chrono::duration<double, std::micro>(\n"
+         "                                 std::chrono::steady_clock::now() - uma_t0)\n"
+         "                                 .count());\n"
+         "            }\n"
+         "            for (const auto& copy : copies) {\n                const VAddr begin = arena_base + copy.srcOffset;\n                uma_write_ticks.erase(",
+         ),
+    ]
+    for old, new in edits:
+        if source.count(old) != 1:
+            raise SystemExit(f"patch_uma_trace_dl: anchor not unique in {cpp} ({source.count(old)})")
+        source = source.replace(old, new, 1)
+    cpp.write_text(source, encoding="utf-8")
+
+
+def patch_texdl_trace(root: Path) -> None:
+    """UNCHARTED_TRACE_TEXDL=1 (opt-in): one [texdl] line per image downloaded on the synchronous
+    readback path (the scheduler.Finish() in ProcessDownloadImages), with its guest address,
+    size, dimensions, bits, format, tiling, the path that queued it (publish, storage, rt or other)
+    and the batch wait time. Idempotent (marker check)."""
+    header = root / "shadps4/video_core/texture_cache/texture_cache.h"
+    cpp = root / "shadps4/video_core/texture_cache/texture_cache.cpp"
+    h_src = header.read_text(encoding="utf-8")
+    c_src = cpp.read_text(encoding="utf-8")
+    if "download_trigger" in h_src:
+        return
+    h_edits = [
+        ("#include <unordered_set>\n", "#include <unordered_map>\n#include <unordered_set>\n"),
+        ("    std::unordered_set<ImageId> download_images;\n",
+         "    std::unordered_set<ImageId> download_images;\n"
+         "    /// UNCHARTED_TRACE_TEXDL: which path queued each pending image download (diagnostic).\n"
+         "    std::unordered_map<ImageId, const char*> download_trigger;\n"),
+    ]
+    c_edits = [
+        ("        download_images.emplace(cache_image_id);\n        return true;\n",
+         "        download_images.emplace(cache_image_id);\n        download_trigger[cache_image_id] = \"publish\";\n        return true;\n"),
+        ("            download_images.emplace(image_id);\n        } else if (UnchartedTinyReadback(image)) {\n"
+         "            std::unique_lock lk{download_images_mutex};\n            download_images.emplace(image_id);\n        }\n",
+         "            download_images.emplace(image_id);\n            download_trigger[image_id] = \"storage\";\n"
+         "        } else if (UnchartedTinyReadback(image)) {\n"
+         "            std::unique_lock lk{download_images_mutex};\n            download_images.emplace(image_id);\n"
+         "            download_trigger[image_id] = \"storage\";\n        }\n"),
+        ("        download_images.emplace(image_id);\n    } else if (UnchartedTinyReadback(image)) {\n"
+         "        std::unique_lock lk{download_images_mutex};\n        download_images.emplace(image_id);\n",
+         "        download_images.emplace(image_id);\n        download_trigger[image_id] = \"rt\";\n"
+         "    } else if (UnchartedTinyReadback(image)) {\n"
+         "        std::unique_lock lk{download_images_mutex};\n        download_images.emplace(image_id);\n"
+         "        download_trigger[image_id] = \"rt\";\n"),
+        ("    boost::container::small_vector<PendingDownload, 16> pending;\n"
+         "    for (const ImageId image_id : download_images) {\n"
+         "        if (auto download = RecordImageDownload(image_id)) {\n"
+         "            pending.push_back(*download);\n"
+         "        }\n"
+         "    }\n",
+         "    boost::container::small_vector<PendingDownload, 16> pending;\n"
+         "    static const bool texdl_on = [] {\n"
+         "        const char* value = std::getenv(\"UNCHARTED_TRACE_TEXDL\");\n"
+         "        return value && value[0] == '1';\n"
+         "    }();\n"
+         "    std::vector<std::string> texdl_lines;\n"
+         "    for (const ImageId image_id : download_images) {\n"
+         "        if (auto download = RecordImageDownload(image_id)) {\n"
+         "            pending.push_back(*download);\n"
+         "            if (texdl_on) {\n"
+         "                const auto& info = slot_images[image_id].info;\n"
+         "                const char* why = download_trigger.contains(image_id) ? download_trigger[image_id] : \"other\";\n"
+         "                texdl_lines.push_back(fmt::format(\n"
+         "                    \"addr={:#x} size={} dims={}x{} bits={} fmt={} tile_mode={} tiled={} trigger={}\",\n"
+         "                    info.guest_address, download->size, info.size.width, info.size.height,\n"
+         "                    info.num_bits, vk::to_string(info.pixel_format),\n"
+         "                    static_cast<int>(info.tile_mode), info.props.is_tiled ? 1 : 0, why));\n"
+         "            }\n"
+         "        }\n"
+         "    }\n"),
+        ("    const auto start = std::chrono::steady_clock::now();\n    scheduler.Finish();\n    u64 bytes = 0;\n",
+         "    const auto start = std::chrono::steady_clock::now();\n    scheduler.Finish();\n"
+         "    if (!texdl_lines.empty()) {\n"
+         "        const double wait_us = std::chrono::duration<double, std::micro>(\n"
+         "            std::chrono::steady_clock::now() - start).count();\n"
+         "        for (const auto& line : texdl_lines) {\n"
+         "            std::fprintf(stderr, \"[texdl] %s batch_pending=%zu wait_us=%.1f\\n\", line.c_str(),\n"
+         "                         pending.size(), wait_us);\n"
+         "        }\n"
+         "        std::fflush(stderr);\n"
+         "    }\n"
+         "    u64 bytes = 0;\n"),
+    ]
+    for path, source, edits in ((header, h_src, h_edits), (cpp, c_src, c_edits)):
+        for old, new in edits:
+            if source.count(old) != 1:
+                raise SystemExit(f"patch_texdl_trace: anchor not unique in {path} ({source.count(old)})")
+            source = source.replace(old, new, 1)
+        path.write_text(source, encoding="utf-8")
+
+
+def patch_uma_nowait(root: Path) -> None:
+    """GOW3_UMA_NOWAIT=1 (diagnostic CEILING switch, default off; meaningful with GOW3_UMA_ALIAS=1
+    and UNCHARTED_TINY_STALE=1). Never waits on the CPU side for GPU readbacks:
+      - DownloadMemory on an aliased arena skips the tick wait and Finish() entirely (the CPU reads
+        whatever the GPU has written so far), and does not drain async landings on entry;
+      - the tiny readback queue (UNCHARTED_TINY_STALE) drops its oldest copy instead of waiting.
+    Skipped waits are counted and logged every 1000 ([uc-uma-nowait]). Output may be wrong; this
+    only measures the rate ceiling. Idempotent (marker check)."""
+    buf = root / "shadps4/video_core/buffer_cache/buffer_cache.cpp"
+    tex = root / "shadps4/video_core/texture_cache/texture_cache.cpp"
+    b_src = buf.read_text(encoding="utf-8")
+    t_src = tex.read_text(encoding="utf-8")
+    if "UmaNoWaitEnabled" in b_src and "UmaNoWaitOn" in t_src:
+        return
+    b_edits = [
+        ("    if (LandingsBusy()) {\n        DrainLandings();\n    }\n    if (UnchartedBufRange::Hit(device_addr, size)) {",
+         "    if (LandingsBusy() && !UmaNoWaitEnabled()) {\n        DrainLandings();\n    }\n    if (UnchartedBufRange::Hit(device_addr, size)) {"),
+        ("struct UmaDownloadStats {\n",
+         r"""// GOW3_UMA_NOWAIT=1 (diagnostic ceiling, default off): aliased downloads never wait.
+bool UmaNoWaitEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("GOW3_UMA_NOWAIT");
+        return value && value[0] == '1';
+    }();
+    return enabled;
+}
+std::atomic<u64> g_uma_nowait_skips{};
+
+struct UmaDownloadStats {
+"""),
+        ("    // gow3 UMA tick wait: the arena is guest memory, so the GPU writes are visible once the\n",
+         r"""    // GOW3_UMA_NOWAIT: no tick wait, no Finish. The CPU sees whatever the GPU has written so far.
+    if (arena->IsUmaAliased() && UmaNoWaitEnabled() && !UnchartedCoalesce::Active()) {
+        const u64 skips = g_uma_nowait_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (skips % 1000 == 0) {
+            std::fprintf(stderr, "[uc-uma-nowait] skipped_waits=%llu\n",
+                         static_cast<unsigned long long>(skips));
+            std::fflush(stderr);
+        }
+        for (const auto& copy : copies) {
+            const VAddr begin = arena_base + copy.srcOffset;
+            uma_write_ticks.erase(boost::icl::interval<VAddr>::right_open(begin, begin + copy.size));
+        }
+        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+        return;
+    }
+    // gow3 UMA tick wait: the arena is guest memory, so the GPU writes are visible once the
+"""),
+    ]
+    t_edits = [
+        ("// gow3: every copy is recorded first and the GPU is waited for once.",
+         r"""// GOW3_UMA_NOWAIT=1 (diagnostic ceiling, with UNCHARTED_TINY_STALE=1): the tiny queue never waits.
+static bool UmaNoWaitOn() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("GOW3_UMA_NOWAIT");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+static std::atomic<u64> g_uma_nowait_tiny_drops{};
+
+// gow3: every copy is recorded first and the GPU is waited for once."""),
+        ("        // Bounded: only when the GPU is more than four submits behind does it wait.\n"
+         "        while (tiny_stale.size() > 4) {\n"
+         "            scheduler.Wait(tiny_stale.front().first);\n"
+         "            land(tiny_stale.front().second);\n"
+         "            tiny_stale.erase(tiny_stale.begin());\n"
+         "        }\n",
+         r"""        // Bounded: only when the GPU is more than four submits behind does it wait.
+        // GOW3_UMA_NOWAIT: it never waits; the oldest copy is dropped (its guest bytes stay stale).
+        while (tiny_stale.size() > 4) {
+            if (UmaNoWaitOn()) {
+                const u64 drops = g_uma_nowait_tiny_drops.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (drops % 1000 == 0) {
+                    std::fprintf(stderr, "[uc-uma-nowait] tiny_drops=%llu\n",
+                                 static_cast<unsigned long long>(drops));
+                    std::fflush(stderr);
+                }
+                runtime.GetStagingPool().FreeDeferred(tiny_stale.front().second.staging);
+            } else {
+                scheduler.Wait(tiny_stale.front().first);
+                land(tiny_stale.front().second);
+            }
+            tiny_stale.erase(tiny_stale.begin());
+        }
+"""),
+    ]
+    for path, source, edits in ((buf, b_src, b_edits), (tex, t_src, t_edits)):
+        for old, new in edits:
+            if source.count(old) != 1:
+                raise SystemExit(f"patch_uma_nowait: anchor not unique in {path} ({source.count(old)})")
+            source = source.replace(old, new, 1)
+        path.write_text(source, encoding="utf-8")
+
+
+def _scopy_replace(path: Path, edits: list, label: str) -> None:
+    """Applies (marker, old, new) edits: skipped when marker already present, anchor must be unique."""
+    text = path.read_text(encoding="utf-8")
+    original = text
+    for marker, old, new in edits:
+        if marker in text:
+            continue
+        if text.count(old) != 1:
+            raise SystemExit(f"{label}: anchor count {text.count(old)} in {path} for {marker!r}")
+        text = text.replace(old, new, 1)
+    if text != original:
+        path.write_text(text, encoding="utf-8")
+
+
+def patch_scopy_trace(root: Path) -> None:
+    """UNCHARTED_TRACE_SCOPY=1 (opt-in, default off): one [scopy] line per ExecuteScalarCopyHLE call with
+    source/dest ranges, whether the source was tracker-dirty and exactly dirty (gpu_modified_ranges), the tick
+    of the last GPU buffer write to the source, dest dirty state, the number of full Finish() calls and the
+    download bytes it caused, and the wait time. Behaviour is unchanged. Idempotent (markers)."""
+    base = root / "shadps4/video_core"
+    _scopy_replace(base / "buffer_cache/buffer_cache.h", [
+        ("namespace UnchartedScopyTrace",
+         "class BufferCache {\n",
+         """// uncharted-arm UNCHARTED_TRACE_SCOPY=1 (opt-in): scalar-copy HLE counters, read by ExecuteScalarCopyHLE.
+namespace UnchartedScopyTrace {
+inline bool Enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("UNCHARTED_TRACE_SCOPY");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+inline std::atomic<unsigned long long> finishes{};
+inline std::atomic<unsigned long long> download_bytes{};
+} // namespace UnchartedScopyTrace
+
+class BufferCache {
+"""),
+        ("#include <mutex>",
+         "#include <deque>\n",
+         "#include <atomic>\n#include <cstdlib>\n#include <mutex>\n#include <deque>\n"),
+        ("ExactGpuModified(",
+         "    [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);\n",
+         """    [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
+    /// uncharted-arm trace: exact GPU-dirty test (gpu_modified_ranges), tracker pages excluded.
+    [[nodiscard]] bool ExactGpuModified(VAddr addr, size_t size);
+    /// uncharted-arm trace: tick of the last traced GPU buffer write overlapping the range (0 = none).
+    [[nodiscard]] u64 ScopyLastWriteTick(VAddr addr, u64 size);
+    void ScopyNoteWrite(VAddr addr, u64 size, u64 tick);
+"""),
+        ("scopy_write_ticks;",
+         "    boost::icl::interval_map<VAddr, u64> uma_write_ticks;\n",
+         """    boost::icl::interval_map<VAddr, u64> uma_write_ticks;
+    // uncharted-arm UNCHARTED_TRACE_SCOPY: tick of the last GPU buffer write per range (trace only).
+    boost::icl::interval_map<VAddr, u64> scopy_write_ticks;
+    std::mutex scopy_trace_mutex;
+"""),
+    ], "patch_scopy_trace/header")
+    _scopy_replace(base / "buffer_cache/buffer_cache.cpp", [
+        ("BufferCache::ExactGpuModified(",
+         "bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {\n",
+         """bool BufferCache::ExactGpuModified(VAddr addr, size_t size) {
+    return gpu_modified_ranges.Intersects(addr, size);
+}
+
+u64 BufferCache::ScopyLastWriteTick(VAddr addr, u64 size) {
+    std::scoped_lock lock{scopy_trace_mutex};
+    u64 tick = 0;
+    const auto span = boost::icl::interval<VAddr>::right_open(addr, addr + size);
+    const auto range = scopy_write_ticks.equal_range(span);
+    for (auto it = range.first; it != range.second; ++it) {
+        tick = std::max<u64>(tick, it->second);
+    }
+    return tick;
+}
+
+void BufferCache::ScopyNoteWrite(VAddr addr, u64 size, u64 tick) {
+    std::scoped_lock lock{scopy_trace_mutex};
+    scopy_write_ticks.set({boost::icl::interval<VAddr>::right_open(addr, addr + size), tick});
+}
+
+bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
+"""),
+        ("ScopyNoteWrite(device_addr",
+         "    if (is_written) {\n        gpu_modified_ranges.Add(device_addr, size);\n",
+         "    if (is_written) {\n        if (UnchartedScopyTrace::Enabled()) {\n"
+         "            ScopyNoteWrite(device_addr, size, scheduler.CurrentTick());\n        }\n"
+         "        gpu_modified_ranges.Add(device_addr, size);\n"),
+        ("UnchartedScopyTrace::finishes",
+         "    scheduler.Finish();\n    write_back();\n}\n",
+         "    if (UnchartedScopyTrace::Enabled()) {\n"
+         "        UnchartedScopyTrace::finishes.fetch_add(1, std::memory_order_relaxed);\n"
+         "        UnchartedScopyTrace::download_bytes.fetch_add(total_size_bytes, std::memory_order_relaxed);\n"
+         "    }\n"
+         "    scheduler.Finish();\n    write_back();\n}\n"),
+    ], "patch_scopy_trace/cpp")
+    _scopy_replace(base / "renderer_vulkan/vk_shader_hle.cpp", [
+        ("scopy_trace = ",
+         "    const bool src_gpu = buffer_cache.IsRegionGpuModified(src.base_address, size);\n",
+         """    const bool src_gpu = buffer_cache.IsRegionGpuModified(src.base_address, size);
+    // UNCHARTED_TRACE_SCOPY=1: per-call trace (see patch_scopy_trace); no effect on the copy itself.
+    const bool scopy_trace = VideoCore::UnchartedScopyTrace::Enabled();
+    const auto scopy_t0 = scopy_trace ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    const unsigned long long scopy_fin0 =
+        scopy_trace ? VideoCore::UnchartedScopyTrace::finishes.load(std::memory_order_relaxed) : 0;
+    const unsigned long long scopy_dlb0 =
+        scopy_trace ? VideoCore::UnchartedScopyTrace::download_bytes.load(std::memory_order_relaxed) : 0;
+    const bool scopy_exact = scopy_trace && buffer_cache.ExactGpuModified(src.base_address, size);
+    const bool scopy_dst_gpu = scopy_trace && buffer_cache.IsRegionGpuModified(dst.base_address, size);
+    const u64 scopy_wtick = scopy_trace ? buffer_cache.ScopyLastWriteTick(src.base_address, size) : 0;
+"""),
+        ("[scopy] pgm=",
+         "    return true;\n}\n\nbool ExecuteShaderHLE(",
+         """    if (scopy_trace) {
+        const double us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - scopy_t0).count();
+        std::fprintf(stderr,
+                     "[scopy] pgm=%llx cnt=%llu src=%#llx dst=%#llx size=%llu src_gpu=%d exact=%d "
+                     "wtick=%llu dst_gpu=%d fin=%llu dlb=%llu wait_us=%.1f\\n",
+                     static_cast<unsigned long long>(info.pgm_hash), static_cast<unsigned long long>(count),
+                     static_cast<unsigned long long>(src.base_address),
+                     static_cast<unsigned long long>(dst.base_address), static_cast<unsigned long long>(size),
+                     src_gpu ? 1 : 0, scopy_exact ? 1 : 0, static_cast<unsigned long long>(scopy_wtick),
+                     scopy_dst_gpu ? 1 : 0,
+                     VideoCore::UnchartedScopyTrace::finishes.load(std::memory_order_relaxed) - scopy_fin0,
+                     VideoCore::UnchartedScopyTrace::download_bytes.load(std::memory_order_relaxed) - scopy_dlb0,
+                     us);
+    }
+    return true;
+}
+
+bool ExecuteShaderHLE("""),
+        ("#include <chrono>",
+         "#include <atomic>\n#include <cstdio>\n#include <vector>",
+         "#include <atomic>\n#include <chrono>\n#include <cstdio>\n#include <vector>"),
+    ], "patch_scopy_trace/hle")
+    print("uncharted scopy trace applied")
+
+
+def patch_scopy_fast(root: Path) -> None:
+    """UNCHARTED_SCOPY_FAST=1 (opt-in, default off). Two changes in ExecuteScalarCopyHLE:
+    (1) the GPU-dirty source is downloaded over its own bytes only (BufferCache::DownloadGuestRange) instead
+    of ReadMemory's 512 KiB window, which can pull unrelated GPU-dirty islands into a Finish();
+    (2) the destination is not written back from the GPU before the copy lands: its GPU-dirty bytes are
+    superseded by the copy, so they are dropped exactly (BufferCache::InvalidateGuestRangeExact) instead of
+    InvalidateMemory's flush, which would write the stale GPU bytes over the copy. Ranges outside the arena
+    fall back to ReadMemory. Requires patch_scopy_trace (shared header). Idempotent (markers)."""
+    base = root / "shadps4/video_core"
+    _scopy_replace(base / "buffer_cache/buffer_cache.h", [
+        ("DownloadGuestRange(",
+         "    [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);\n",
+         "    [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);\n"
+         "    /// uncharted-arm UNCHARTED_SCOPY_FAST: downloads GPU-dirty bytes of [addr, addr+size) only.\n"
+         "    void DownloadGuestRange(VAddr addr, u64 size);\n"
+         "    /// uncharted-arm UNCHARTED_SCOPY_FAST: a guest range the caller overwrites; its GPU-dirty bytes are dropped.\n"
+         "    void InvalidateGuestRangeExact(VAddr addr, u64 size);\n"),
+    ], "patch_scopy_fast/header")
+    _scopy_replace(base / "buffer_cache/buffer_cache.cpp", [
+        ("BufferCache::DownloadGuestRange(",
+         "bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {\n",
+         """void BufferCache::DownloadGuestRange(VAddr addr, u64 size) {
+    const u32 first_block = addr >> block_shift;
+    const u32 last_block = (addr + size - 1) >> block_shift;
+    const auto* arena = GetArena(first_block, last_block);
+    if (addr < arena->cpu_addr || addr + size > arena->cpu_addr + arena->size_bytes) {
+        ReadMemory(addr, size, false, true);
+        return;
+    }
+    DownloadMemory(arena, addr, size);
+}
+
+void BufferCache::InvalidateGuestRangeExact(VAddr addr, u64 size) {
+    // The GPU bytes of this range are superseded by the caller's write: drop the exact dirty ranges
+    // (no write-back). The tracker flag stays set, as on every early return of DownloadMemory.
+    gpu_modified_ranges.Subtract(addr, size);
+    memory_tracker->InvalidateRegion(addr, size, [this, addr, size] {
+        memory_tracker->MarkRegionAsCpuModified(addr, size);
+    });
+}
+
+bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
+"""),
+    ], "patch_scopy_fast/cpp")
+    _scopy_replace(base / "renderer_vulkan/vk_shader_hle.cpp", [
+        ("ScopyFastEnabled(",
+         "static constexpr u64 SCALAR_COPY_SHADER_HASH = 0x2d215c3b;\n",
+         """// UNCHARTED_SCOPY_FAST=1 (opt-in, default off): see patch_scopy_fast.
+static bool ScopyFastEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("UNCHARTED_SCOPY_FAST");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+static constexpr u64 SCALAR_COPY_SHADER_HASH = 0x2d215c3b;
+"""),
+        ("if (ScopyFastEnabled()) {",
+         "        buffer_cache.ReadMemory(src.base_address, size, false, true);\n",
+         """        if (ScopyFastEnabled()) {
+            buffer_cache.DownloadGuestRange(src.base_address, size);
+        } else {
+            buffer_cache.ReadMemory(src.base_address, size, false, true);
+        }
+"""),
+        ("InvalidateGuestRangeExact(",
+         "    buffer_cache.InvalidateMemory(dst.base_address, size, true);\n",
+         """    if (ScopyFastEnabled()) {
+        buffer_cache.InvalidateGuestRangeExact(dst.base_address, size);
+    } else {
+        buffer_cache.InvalidateMemory(dst.base_address, size, true);
+    }
+"""),
+    ], "patch_scopy_fast/hle")
+    print("uncharted scopy fast applied")
+
+
+def _apply_exact_edits(path: Path, marker: str, edits: list, what: str) -> None:
+    """Idempotent multi-edit: skips when `marker` is already present; each anchor must match once."""
+    source = path.read_text(encoding="utf-8")
+    if marker in source:
+        return
+    for old, new in edits:
+        count = source.count(old)
+        if count != 1:
+            raise SystemExit(f"{what}: anchor matched {count} times in {path}: {old[:80]!r}")
+        source = source.replace(old, new, 1)
+    path.write_text(source, encoding="utf-8")
+
+
+def patch_dense_arena_fast(cpp_path: Path, header_path: Path) -> None:
+    """UNCHARTED_DENSE_ARENA_FAST=1 (default off): O(1) hit path for GetDenseArena.
+
+    Dense arenas are pairwise disjoint (the migration fixpoint absorbs every overlap), so the only
+    arena that can contain a request is the one with the largest start_block <= first_block. The
+    ordered index finds it in O(log N); the last-hit hint short-circuits repeated binds while
+    dense_generation is unchanged (it is bumped before every migration, which is the only point
+    where arenas are removed). The hit path returns before the `selected` vector exists, so it
+    does not allocate. Every other request falls through to the unchanged slow path, and the
+    index and hint are kept in step with dense_arenas at the migration insert and retire points.
+    """
+    header_edits = [(
+        "#include <functional>\n",
+        "#include <functional>\n#include <map>\n",
+    ), (
+        "    u64 dense_generation = 0; ///< gow3: see DenseGeneration()\n",
+        "    u64 dense_generation = 0; ///< gow3: see DenseGeneration()\n"
+        "    // uncharted-arm: UNCHARTED_DENSE_ARENA_FAST index (start_block -> arena) and hint.\n"
+        "    std::map<u64, DenseArena*> dense_index;\n"
+        "    DenseArena* dense_last_hit = nullptr;\n"
+        "    u64 dense_last_hit_generation = ~u64{0};\n",
+    )]
+    _apply_exact_edits(header_path, "dense_last_hit_generation", header_edits,
+                       "patch_dense_arena_fast/header")
+    cpp_edits = [(
+        "    u64 start_block = first_block;\n"
+        "    u64 end_block = last_block + 1;\n"
+        "    std::vector<DenseArena*> selected;\n",
+        """    // uncharted-arm: UNCHARTED_DENSE_ARENA_FAST (default off). A request inside one arena
+    // returns that arena here; the slow path below handles every other case unchanged.
+    static const bool dense_arena_fast = [] {
+        const char* value = std::getenv("UNCHARTED_DENSE_ARENA_FAST");
+        return value && *value && *value != '0';
+    }();
+    if (dense_arena_fast) {
+        const u64 request_end = last_block + 1;
+        if (dense_last_hit && dense_last_hit_generation == dense_generation &&
+            dense_last_hit->start_block <= first_block &&
+            dense_last_hit->end_block >= request_end) {
+            return dense_last_hit->buffer.get();
+        }
+        const auto it = dense_index.upper_bound(first_block);
+        if (it != dense_index.begin()) {
+            DenseArena* arena = std::prev(it)->second;
+            if (arena->end_block >= request_end) {
+                dense_last_hit = arena;
+                dense_last_hit_generation = dense_generation;
+                return arena->buffer.get();
+            }
+        }
+    }
+    u64 start_block = first_block;
+    u64 end_block = last_block + 1;
+    std::vector<DenseArena*> selected;
+""",
+    ), (
+        "        std::vector<std::unique_ptr<DenseArena>> retired;\n",
+        "        // uncharted-arm: UNCHARTED_DENSE_ARENA_FAST index must drop the selected arenas.\n"
+        "        for (const DenseArena* arena : selected) {\n"
+        "            dense_index.erase(arena->start_block);\n"
+        "        }\n"
+        "        std::vector<std::unique_ptr<DenseArena>> retired;\n",
+    ), (
+        "    const Buffer* result = new_arena->buffer.get();\n"
+        "    dense_arenas.push_back(std::move(new_arena));\n",
+        "    const Buffer* result = new_arena->buffer.get();\n"
+        "    dense_index.insert_or_assign(new_arena->start_block, new_arena.get());\n"
+        "    dense_arenas.push_back(std::move(new_arena));\n",
+    )]
+    _apply_exact_edits(cpp_path, "UNCHARTED_DENSE_ARENA_FAST", cpp_edits,
+                       "patch_dense_arena_fast/cpp")
+    print("uncharted dense arena fast applied")
+
+
+def patch_index_copy_miss_only(path: Path) -> None:
+    """UNCHARTED_INDEX_COPY_LAZY=1 (default off): copy the motion index buffer only on a miss.
+
+    IndexRangeCache::Get returns the cached entry without calling the scan lambda while
+    `frame - verified < Revalidate`; the bytes are read only inside the lambda (the scan and the
+    XXH3 key). On a hit the old code copied up to 64 MB and then discarded it, so the copy can be
+    moved into the lambda without changing any value the draw uses. The copy and its failure
+    check stay ahead of the scan, so a miss sees the same bytes at the same point in the frame.
+    The one difference is a copy that fails on a miss: the empty result is then cached for up to
+    Revalidate frames, where the old code retried. The copy fails only when guest memory is
+    unavailable, which the IsValidGpuMapping and ClampRangeSize checks above already exclude.
+    """
+    edits = [(
+        "                    std::vector<u8> index_data(bytes);\n"
+        "                    if (memory->CopySparseMemory(index_address, index_data.data(), bytes)) {\n",
+        "                    // uncharted-arm: UNCHARTED_INDEX_COPY_LAZY (default off). The copy moves\n"
+        "                    // into the scan lambda, so a cache hit does not copy the buffer.\n"
+        "                    static const bool index_copy_lazy = [] {\n"
+        "                        const char* value = std::getenv(\"UNCHARTED_INDEX_COPY_LAZY\");\n"
+        "                        return value && *value && *value != '0';\n"
+        "                    }();\n"
+        "                    std::vector<u8> index_data(index_copy_lazy ? 0 : bytes);\n"
+        "                    if (index_copy_lazy ||\n"
+        "                        memory->CopySparseMemory(index_address, index_data.data(), bytes)) {\n",
+    ), (
+        "                                const auto* data = index_data.data();\n",
+        "                                if (index_copy_lazy) {\n"
+        "                                    index_data.resize(bytes);\n"
+        "                                    if (!memory->CopySparseMemory(index_address,\n"
+        "                                                                  index_data.data(), bytes)) {\n"
+        "                                        return Motion::IndexRangeCache::Result{};\n"
+        "                                    }\n"
+        "                                }\n"
+        "                                const auto* data = index_data.data();\n",
+    )]
+    _apply_exact_edits(path, "UNCHARTED_INDEX_COPY_LAZY", edits, "patch_index_copy_miss_only")
+    print("uncharted index copy miss-only applied")
+
+
+def patch_uc_readpc_trace(path: Path) -> None:
+    """UNCHARTED_TRACE_READPC=<guest addr> (opt-in, inert when unset; standalone, not in main()).
+
+    Logs every CPU read fault on the 16 KiB page that holds the address, before and after
+    rasterizer->ReadMemory: monotonic ns, the faulting host PC (Common::GetRip; map it to guest
+    code with nm/atos on the game image), the fault address, stage (0 entry, 1 exit), the
+    GPU-side flag and the handled result. Stage 1 minus stage 0 is the time the read blocked.
+    """
+    source = path.read_text(encoding="utf-8")
+    if "UNCHARTED_TRACE_READPC" in source:
+        return
+    _add_include_once(path, "#include <chrono>\n", '#include "video_core/uncharted_fault_trace.h"\n')
+    _replace_once(
+        path,
+        "    static bool GuestFaultSignalHandler(void* context, void* fault_address) {\n",
+        r'''    // gow3 UNCHARTED_TRACE_READPC=<guest addr> (opt-in): see patch_uc_readpc_trace.
+    static void UncTraceReadPc(void* context, VAddr addr, bool is_gpu_thread, int stage,
+                               bool handled) {
+        static const u64 watch_page = [] {
+            const char* env = std::getenv("UNCHARTED_TRACE_READPC");
+            if (!env || !*env) {
+                return ~u64{0};
+            }
+            return static_cast<u64>(std::strtoull(env, nullptr, 0)) >> PM_PAGE_BITS;
+        }();
+        if (watch_page == ~u64{0} || (addr >> PM_PAGE_BITS) != watch_page) {
+            return;
+        }
+        static std::atomic<u32> lines{0};
+        if (lines.fetch_add(1, std::memory_order_relaxed) >= 4000) {
+            return;
+        }
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+        std::fprintf(stderr,
+                     "[uncharted-readpc] ns=%lld stage=%d pc=%p addr=%#llx gpu=%d handled=%d\n",
+                     static_cast<long long>(ns), stage, Common::GetRip(context),
+                     static_cast<unsigned long long>(addr), is_gpu_thread ? 1 : 0,
+                     handled ? 1 : 0);
+        std::fflush(stderr);
+    }
+
+    static bool GuestFaultSignalHandler(void* context, void* fault_address) {
+''',
+        "GuestFaultSignalHandler declaration (readpc)",
+    )
+    _replace_once(
+        path,
+        "            handled = rasterizer->ReadMemory(addr, 8, is_gpu_thread);\n",
+        "            UncTraceReadPc(context, addr, is_gpu_thread, 0, false);\n"
+        "            handled = rasterizer->ReadMemory(addr, 8, is_gpu_thread);\n"
+        "            UncTraceReadPc(context, addr, is_gpu_thread, 1, handled);\n",
+        "ReadMemory call in fault handler (readpc)",
+    )
+    print("uncharted readpc trace applied")
+
+
+def patch_growth_trace(gpu: Path) -> None:
+    """Opt-in UNCHARTED_TRACE_GROWTH=1 (evidence only, zero cost off): every 10 s print the live
+    sizes of the dense arenas, buffer arenas, texture images and image views, with the frame count.
+    `gpu` is the gpu/ directory of the GoW3 GPU source copy. Idempotent."""
+    marker = "UNCHARTED_TRACE_GROWTH"
+    bc_h = gpu / "shadps4/video_core/buffer_cache/buffer_cache.h"
+    tc_h = gpu / "shadps4/video_core/texture_cache/texture_cache.h"
+    rs_cpp = gpu / "shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp"
+    _patch_once_marked(
+        bc_h, marker,
+        "    static constexpr u64 MIN_BLOCK_SIZE = 16_KB;\n\npublic:\n",
+        "    static constexpr u64 MIN_BLOCK_SIZE = 16_KB;\n\npublic:\n"
+        "    /* UNCHARTED_TRACE_GROWTH (diagnostic, read-only) */\n"
+        "    std::size_t GrowthDenseArenas() const { return dense_arenas.size(); }\n"
+        "    std::size_t GrowthBufferArenas() const { return arenas.size(); }\n\n",
+        "BufferCache public section",
+    )
+    _patch_once_marked(
+        tc_h, marker,
+        "\npublic:\n    enum class BindingType : u32 {",
+        "\npublic:\n"
+        "    /* UNCHARTED_TRACE_GROWTH (diagnostic, read-only) */\n"
+        "    std::size_t GrowthImages() const { return slot_images.size(); }\n"
+        "    std::size_t GrowthImageViews() const { return slot_image_views.size(); }\n\n"
+        "    enum class BindingType : u32 {",
+        "TextureCache public section",
+    )
+    _patch_once_marked(
+        rs_cpp, marker,
+        "    const u64 frame = Gow3Stats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;\n",
+        "    const u64 frame = Gow3Stats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;\n"
+        "    // UNCHARTED_TRACE_GROWTH=1 (opt-in, evidence only): every 10 s print the live sizes of\n"
+        "    // the caches that can grow over a run, so a slowdown can be matched to growth.\n"
+        "    {\n"
+        "        static const bool growth_on = [] {\n"
+        "            const char* value = std::getenv(\"UNCHARTED_TRACE_GROWTH\");\n"
+        "            return value && value[0] == '1';\n"
+        "        }();\n"
+        "        static const auto growth_start = std::chrono::steady_clock::now();\n"
+        "        static auto growth_next = growth_start;\n"
+        "        const auto growth_now = std::chrono::steady_clock::now();\n"
+        "        if (growth_on && growth_now >= growth_next) {\n"
+        "            growth_next = growth_now + std::chrono::seconds(10);\n"
+        "            std::printf(\"[growth] t=%.0fs frame=%llu dense_arenas=%zu buffer_arenas=%zu \"\n"
+        "                        \"images=%zu image_views=%zu\\n\",\n"
+        "                        std::chrono::duration<double>(growth_now - growth_start).count(),\n"
+        "                        static_cast<unsigned long long>(frame),\n"
+        "                        buffer_cache.GrowthDenseArenas(), buffer_cache.GrowthBufferArenas(),\n"
+        "                        texture_cache.GrowthImages(), texture_cache.GrowthImageViews());\n"
+        "            std::fflush(stdout);\n"
+        "        }\n"
+        "    }\n",
+        "NoteFrameStart frame anchor",
+    )
+    text = rs_cpp.read_text(encoding="utf-8")
+    if "#include <chrono>" not in text:
+        _replace_once(rs_cpp, "#include <cstdlib>\n#include <cstdio>\n",
+                      "#include <cstdlib>\n#include <cstdio>\n#include <chrono>\n",
+                      "cstdio include in vk_rasterizer.cpp")
+    print("uncharted growth trace applied")
+
+
+def patch_passend_barrier_site(root: Path) -> None:
+    """GOW3_PERF_DIAG pass-end census: key barrier-flush ends by the FlushBarriers caller.
+
+    Standalone, not in main(). The census (Scheduler::EndRendering) already keys each end on its
+    caller; FlushBarriers ended every pass from one site (vk_runtime.cpp:929). Passing the caller
+    through makes the census name the barrier's origin. Diagnostic only: no behaviour change.
+    """
+    renderer = root / "shadps4/video_core/renderer_vulkan"
+    header = renderer / "vk_runtime.h"
+    source = renderer / "vk_runtime.cpp"
+    if "void FlushBarriers(std::source_location caller" not in header.read_text(encoding="utf-8"):
+        _add_include_once(header, "#include <source_location>\n", '#include "common/types.h"\n')
+        _replace_once(header, "    void FlushBarriers();\n",
+                      "    void FlushBarriers(std::source_location caller = std::source_location::current());\n",
+                      "FlushBarriers declaration (passend)")
+    if "void Runtime::FlushBarriers(std::source_location caller) {" not in source.read_text(encoding="utf-8"):
+        _replace_once(source, "void Runtime::FlushBarriers() {\n",
+                      "void Runtime::FlushBarriers(std::source_location caller) {\n",
+                      "FlushBarriers definition (passend)")
+        _replace_once(source, "    scheduler.EndRendering();\n    scheduler.Record([memory = memory_barrier,",
+                      "    scheduler.EndRendering(caller);\n    scheduler.Record([memory = memory_barrier,",
+                      "FlushBarriers pass end (passend)")
+    print("passend barrier site applied")
+
+
+PRESENT_TIMING_OLD = "        if (!swapchain.Present() && window.GetWidth() != 0 && window.GetHeight() != 0) {\n"
+PRESENT_TIMING_NEW = r"""        // uncharted-arm (UNCHARTED_PRESENT_TIMING=1, default off): one stderr line per swapchain
+        // present with CLOCK_MONOTONIC ms (same clock as the flip-rate lines) and how long Present blocked.
+        static const bool present_timing = [] {
+            const char* e = std::getenv("UNCHARTED_PRESENT_TIMING");
+            return e && e[0] == '1';
+        }();
+        timespec pt0{}, pt1{};
+        if (present_timing) clock_gettime(CLOCK_MONOTONIC, &pt0);
+        const bool present_ok = swapchain.Present();
+        if (present_timing) {
+            clock_gettime(CLOCK_MONOTONIC, &pt1);
+            static unsigned present_seq = 0;
+            const long long dur_us = ((long long)(pt1.tv_sec - pt0.tv_sec) * 1000000000LL + (pt1.tv_nsec - pt0.tv_nsec)) / 1000;
+            std::fprintf(stderr, "[present-timing] seq=%u game=%d reusing=%d mono_ms=%lld dur_us=%lld\n",
+                         ++present_seq, is_game_frame ? 1 : 0, is_reusing_frame ? 1 : 0,
+                         (long long)pt1.tv_sec * 1000 + pt1.tv_nsec / 1000000, dur_us);
+        }
+        if (!present_ok && window.GetWidth() != 0 && window.GetHeight() != 0) {
+"""
+INCLUDE_OLD = '#include "common/debug.h"\n'
+INCLUDE_NEW = '#include <ctime>\n#include "common/debug.h"\n'
+def patch_present_timing(root: Path) -> None:
+    """Opt-in UNCHARTED_PRESENT_TIMING=1: stderr line per swapchain present (idempotent; off = no effect)."""
+    presenter = root / "shadps4/video_core/renderer_vulkan/vk_presenter.cpp"
+    _edit_once(presenter, INCLUDE_OLD, INCLUDE_NEW, "presenter include block")
+    _edit_once(presenter, PRESENT_TIMING_OLD, PRESENT_TIMING_NEW, "Present swapchain call")
+
+
+# Barrier diagnostics and narrowing (standalone, not in main()). Both are opt-in by env var.
+BARRIER_TRACE_ANCHOR = (
+    "    if (!dep_info.memoryBarrierCount && !dep_info.imageMemoryBarrierCount) {\n"
+    "        return;\n"
+    "    }\n"
+)
+BARRIER_TRACE_BLOCK = r"""
+    // uncharted-arm (UNCHARTED_TRACE_BARRIER=1, default off): one stderr line per flush that
+    // ends a pass: caller line, whether a buffer write is pending, and each pending image
+    // transition as old>new layout (w/r = source access writes or only reads).
+    static const bool trace_barriers = [] {
+        const char* v = std::getenv("UNCHARTED_TRACE_BARRIER");
+        return v && v[0] == '1';
+    }();
+    if (trace_barriers) {
+        const auto layout_name = [](vk::ImageLayout l) -> const char* {
+            switch (l) {
+            case vk::ImageLayout::eUndefined: return "U";
+            case vk::ImageLayout::eShaderReadOnlyOptimal: return "SRO";
+            case vk::ImageLayout::eGeneral: return "GEN";
+            case vk::ImageLayout::eColorAttachmentOptimal: return "CA";
+            case vk::ImageLayout::eDepthAttachmentOptimal: return "DA";
+            case vk::ImageLayout::eDepthReadOnlyOptimal: return "DRO";
+            case vk::ImageLayout::eDepthStencilAttachmentOptimal: return "DSA";
+            case vk::ImageLayout::eDepthStencilReadOnlyOptimal: return "DSRO";
+            case vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal: return "DROSA";
+            case vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT: return "FB";
+            case vk::ImageLayout::eTransferSrcOptimal: return "TS";
+            case vk::ImageLayout::eTransferDstOptimal: return "TD";
+            default: return "?";
+            }
+        };
+        constexpr auto image_write_flags =
+            vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+            vk::AccessFlagBits2::eColorAttachmentWrite |
+            vk::AccessFlagBits2::eDepthStencilAttachmentWrite | vk::AccessFlagBits2::eMemoryWrite;
+        std::string kinds;
+        for (const auto& b : image_barriers) {
+            kinds += layout_name(b.oldLayout);
+            kinds += '>';
+            kinds += layout_name(b.newLayout);
+            kinds += static_cast<bool>(b.srcAccessMask & image_write_flags) ? "w," : "r,";
+        }
+        std::fprintf(stderr, "[barrier-trace] line=%u mem=%d imgs=%zu kinds=%s\n",
+                     caller.line(), static_cast<bool>(memory_barrier.srcStageMask) ? 1 : 0,
+                     image_barriers.size(), kinds.c_str());
+    }
+"""
+
+
+def patch_barrier_trace(root: Path) -> None:
+    """Opt-in UNCHARTED_TRACE_BARRIER=1: one stderr line per pass-ending barrier flush (diagnostic)."""
+    source = root / "shadps4/video_core/renderer_vulkan/vk_runtime.cpp"
+    _edit_once(source, BARRIER_TRACE_ANCHOR, BARRIER_TRACE_ANCHOR + BARRIER_TRACE_BLOCK,
+               "FlushBarriers early return (barrier trace)")
+    print("barrier trace applied")
+
+
+BARRIER_NARROW_HELPERS = r"""namespace {
+// uncharted-arm barrier narrowing (UNCHARTED_BARRIER_NARROW=1, default off).
+//
+// FlushBarriers ends the open render pass so its barriers are recorded outside dynamic
+// rendering. Hazard argument for the narrowed path (only the draw-path flush passes
+// may_stay_open):
+//  - a memory-only barrier (pending buffer writes, AccessBuffer) is an execution and memory
+//    dependency between commands. It is recorded at its command position: after every draw
+//    already recorded in the pass, before the draw that needed it. srcStage/srcAccess are
+//    unchanged, dstStage stays eAllCommands. No hazard is dropped; only the pass split goes.
+//  - an image transition is recorded in the pass only when its old layout is Undefined,
+//    ShaderReadOnly or a transfer layout. Those images are never attachments of the open pass
+//    (attachments hold their attachment layouts, General and feedback layouts included, while
+//    rendering), so a layout change does not touch an attachment in use. Any other old layout
+//    (render target or depth written by the open pass, General, feedback) keeps the split, so
+//    a sampled render target still ends the pass before it is read.
+//  - the draw's own render-target transitions have attachment new layouts and are queued only
+//    on a layout change; they reach this path only when the pass is not continuing, and then
+//    the old pass is ended by BeginRendering just after the barrier.
+bool BarrierNarrowEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("UNCHARTED_BARRIER_NARROW");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+bool ImageBarriersKeepPassOpen(const VideoCore::Image::Barriers& barriers) {
+    for (const auto& b : barriers) {
+        switch (b.oldLayout) {
+        case vk::ImageLayout::eUndefined:
+        case vk::ImageLayout::eShaderReadOnlyOptimal:
+        case vk::ImageLayout::eTransferSrcOptimal:
+        case vk::ImageLayout::eTransferDstOptimal:
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+"""
+BARRIER_NARROW_END = r"""    // uncharted-arm (UNCHARTED_BARRIER_NARROW=1): the draw-path flush keeps the pass open when
+    // every pending image barrier is safe in-pass (see BarrierNarrowEnabled above).
+    if (!(may_stay_open && BarrierNarrowEnabled() && ImageBarriersKeepPassOpen(image_barriers))) {
+        scheduler.EndRendering(caller);
+    }
+"""
+
+
+def patch_barrier_narrow(root: Path) -> None:
+    """Opt-in UNCHARTED_BARRIER_NARROW=1: draw-path barrier flush keeps the pass open when safe."""
+    renderer = root / "shadps4/video_core/renderer_vulkan"
+    header = renderer / "vk_runtime.h"
+    source = renderer / "vk_runtime.cpp"
+    raster = renderer / "vk_rasterizer.cpp"
+    _edit_once(header,
+               "    void FlushBarriers(std::source_location caller = std::source_location::current());\n",
+               "    void FlushBarriers(std::source_location caller = std::source_location::current(),\n"
+               "                       bool may_stay_open = false);\n",
+               "FlushBarriers declaration (barrier narrow)")
+    _edit_once(source, "void Runtime::FlushBarriers(std::source_location caller) {\n",
+               BARRIER_NARROW_HELPERS + "void Runtime::FlushBarriers(std::source_location caller, bool may_stay_open) {\n",
+               "FlushBarriers definition (barrier narrow)")
+    _edit_once(source,
+               "    scheduler.EndRendering(caller);\n    scheduler.Record([memory = memory_barrier,",
+               BARRIER_NARROW_END + "    scheduler.Record([memory = memory_barrier,",
+               "FlushBarriers pass end (barrier narrow)")
+    # The same flush text also appears in the indirect-draw path (line ~2105): anchor on the
+    # EmitVertexBuffers/EmitIndexBuffer lines that only DrawRecord has above it.
+    _edit_once(raster,
+               "    EmitVertexBuffers();\n    if (is_indexed) {\n        EmitIndexBuffer();\n    }\n\n"
+               "    if (needs_barrier) {\n        runtime.FlushBarriers();\n    }\n\n    // gow3: screen-space",
+               "    EmitVertexBuffers();\n    if (is_indexed) {\n        EmitIndexBuffer();\n    }\n\n"
+               "    if (needs_barrier) {\n        runtime.FlushBarriers(std::source_location::current(), true);\n    }\n\n    // gow3: screen-space",
+               "draw-path barrier flush (barrier narrow)")
+    print("barrier narrow applied")
+
+
+BARRIER_ATTACH_HEADER_ANCHOR = (
+    "    [[nodiscard]] bool IsRenderingWith(const RenderState& state) const {\n"
+    "        return is_rendering && RenderStateContinues(state);\n"
+    "    }\n"
+)
+BARRIER_ATTACH_HEADER_NEW = BARRIER_ATTACH_HEADER_ANCHOR + r"""
+    /// gow3 (UNCHARTED_BARRIER_NARROW=1): whether the open rendering scope has `view` as an attachment.
+    [[nodiscard]] bool RenderingAttaches(vk::ImageView view) const {
+        if (!is_rendering) {
+            return false;
+        }
+        for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
+            if (render_state.color_attachments[i].image_view == view) {
+                return true;
+            }
+        }
+        return render_state.depth_stencil_attachment.image_view == view;
+    }
+"""
+BARRIER_NATIVE_HEADER_ANCHOR = (
+    "    void BeforeImageAccess() {\n"
+    "        if (image_access_hook) {\n"
+    "            image_access_hook(image_access_context);\n"
+    "        }\n"
+    "    }\n"
+)
+BARRIER_NATIVE_HEADER_NEW = BARRIER_NATIVE_HEADER_ANCHOR + r"""
+    /// gow3 (UNCHARTED_BARRIER_NARROW=1): the scene bookkeeping of Transit, without a barrier.
+    void NativeAccessOnly(VideoCore::Image& image, vk::AccessFlags2 dst_access);
+"""
+# SceneTargets is incomplete in the header, so the body lives in vk_runtime.cpp.
+BARRIER_NATIVE_CPP_ANCHOR = "bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,\n"
+BARRIER_NATIVE_CPP_NEW = r"""void Runtime::NativeAccessOnly(VideoCore::Image& image, vk::AccessFlags2 dst_access) {
+    BeforeImageAccess();
+    if (scene_targets) {
+        scene_targets->NativeAccess(image, dst_access);
+    }
+}
+
+""" + BARRIER_NATIVE_CPP_ANCHOR
+BARRIER_BEGIN_TOP_OLD = (
+    "RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {\n"
+    "    attachment_feedback_loop = false;\n"
+)
+BARRIER_BEGIN_TOP_NEW = BARRIER_BEGIN_TOP_OLD + r"""    // uncharted-arm (UNCHARTED_BARRIER_NARROW=1, default off): a color or depth attachment that
+    // the open rendering scope already has, in the same layout, is not transitioned here. Its
+    // Transit would only add a write-after-write barrier, which ends the pass. The transition is
+    // queued at the end of this function if the scope does not continue with this draw's state.
+    struct SamePassTransit {
+        VideoCore::Image* image;
+        vk::ImageLayout layout;
+        vk::PipelineStageFlags2 stage;
+        vk::AccessFlags2 access;
+        std::optional<VideoCore::SubresourceRange> range;
+    };
+    std::vector<SamePassTransit> same_pass_transits;
+    static const bool narrow_same_pass = [] {
+        const char* v = std::getenv("UNCHARTED_BARRIER_NARROW");
+        return v && v[0] == '1';
+    }();
+"""
+BARRIER_COLOR_OLD = (
+    "        } else {\n"
+    "            needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,\n"
+    "                                             vk::PipelineStageFlagBits2::eColorAttachmentOutput,\n"
+    "                                             vk::AccessFlagBits2::eColorAttachmentWrite |\n"
+    "                                                 vk::AccessFlagBits2::eColorAttachmentRead,\n"
+    "                                             desc.view_info.range);\n"
+    "        }\n"
+)
+BARRIER_COLOR_NEW = (
+    "        } else if (narrow_same_pass && scheduler.RenderingAttaches(*image_view.image_view) &&\n"
+    "                   image->backing->state.layout == vk::ImageLayout::eColorAttachmentOptimal) {\n"
+    "            // Same layout, already an attachment of the open scope: see the end of this function.\n"
+    "            runtime.NativeAccessOnly(*image, vk::AccessFlagBits2::eColorAttachmentWrite |\n"
+    "                                                 vk::AccessFlagBits2::eColorAttachmentRead);\n"
+    "            same_pass_transits.push_back({image, vk::ImageLayout::eColorAttachmentOptimal,\n"
+    "                                          vk::PipelineStageFlagBits2::eColorAttachmentOutput,\n"
+    "                                          vk::AccessFlagBits2::eColorAttachmentWrite |\n"
+    "                                              vk::AccessFlagBits2::eColorAttachmentRead,\n"
+    "                                          desc.view_info.range});\n"
+    "        } else {\n"
+    "            needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,\n"
+    "                                             vk::PipelineStageFlagBits2::eColorAttachmentOutput,\n"
+    "                                             vk::AccessFlagBits2::eColorAttachmentWrite |\n"
+    "                                                 vk::AccessFlagBits2::eColorAttachmentRead,\n"
+    "                                             desc.view_info.range);\n"
+    "        }\n"
+)
+BARRIER_DEPTH_OLD = (
+    "        if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout,\n"
+    "                                         vk::PipelineStageFlagBits2::eEarlyFragmentTests |\n"
+    "                                             vk::PipelineStageFlagBits2::eLateFragmentTests,\n"
+    "                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite |\n"
+    "                                             vk::AccessFlagBits2::eDepthStencilAttachmentRead,\n"
+    "                                         desc.view_info.range);\n"
+)
+BARRIER_DEPTH_NEW = (
+    "        if (!reduced && narrow_same_pass && scheduler.RenderingAttaches(*image_view.image_view) &&\n"
+    "            image.backing->state.layout == new_layout) {\n"
+    "            runtime.NativeAccessOnly(image, vk::AccessFlagBits2::eDepthStencilAttachmentWrite |\n"
+    "                                                vk::AccessFlagBits2::eDepthStencilAttachmentRead);\n"
+    "            same_pass_transits.push_back({&image, new_layout,\n"
+    "                                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |\n"
+    "                                              vk::PipelineStageFlagBits2::eLateFragmentTests,\n"
+    "                                          vk::AccessFlagBits2::eDepthStencilAttachmentWrite |\n"
+    "                                              vk::AccessFlagBits2::eDepthStencilAttachmentRead,\n"
+    "                                          desc.view_info.range});\n"
+    "        } else if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout,\n"
+    "                                         vk::PipelineStageFlagBits2::eEarlyFragmentTests |\n"
+    "                                             vk::PipelineStageFlagBits2::eLateFragmentTests,\n"
+    "                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite |\n"
+    "                                             vk::AccessFlagBits2::eDepthStencilAttachmentRead,\n"
+    "                                         desc.view_info.range);\n"
+)
+BARRIER_END_OLD = (
+    "    if (key.motion_vectors) {\n"
+    "        object_motion->Attach(state, state.width, state.height);\n"
+    "    }\n"
+    "    return state;\n"
+    "}\n"
+)
+BARRIER_END_NEW = (
+    "    if (key.motion_vectors) {\n"
+    "        object_motion->Attach(state, state.width, state.height);\n"
+    "    }\n"
+    "    // uncharted-arm (UNCHARTED_BARRIER_NARROW=1): hazard argument for the skipped transitions.\n"
+    "    // Continuing the open scope with this state keeps every attachment in its layout, so the\n"
+    "    // only ordering left is the attachment write ordering inside one rendering scope, which\n"
+    "    // Vulkan keeps in primitive (API) order per sample; the barrier only ended the scope.\n"
+    "    // Not continuing: the scope ends in BeginRendering, so the transition is queued as before,\n"
+    "    // between the two scopes. Shader reads of these images are not affected: a sampled\n"
+    "    // attachment still transitions to a read layout, which ends the pass.\n"
+    "    if (!same_pass_transits.empty() && !scheduler.IsRenderingWith(state)) {\n"
+    "        for (const auto& t : same_pass_transits) {\n"
+    "            needs_barrier |= runtime.Transit(t.image, t.layout, t.stage, t.access, t.range);\n"
+    "        }\n"
+    "    }\n"
+    "    return state;\n"
+    "}\n"
+)
+
+
+def patch_barrier_narrow_attach(root: Path) -> None:
+    """Opt-in UNCHARTED_BARRIER_NARROW=1 (part 2): same-layout attachment transitions inside an
+    open, continuing rendering scope are not queued. Standalone; idempotent."""
+    renderer = root / "shadps4/video_core/renderer_vulkan"
+    _edit_once(renderer / "vk_scheduler.h", BARRIER_ATTACH_HEADER_ANCHOR, BARRIER_ATTACH_HEADER_NEW,
+               "Scheduler::IsRenderingWith (attach narrow)")
+    _edit_once(renderer / "vk_runtime.h", BARRIER_NATIVE_HEADER_ANCHOR, BARRIER_NATIVE_HEADER_NEW,
+               "Runtime::BeforeImageAccess (attach narrow)")
+    _edit_once(renderer / "vk_runtime.cpp", BARRIER_NATIVE_CPP_ANCHOR, BARRIER_NATIVE_CPP_NEW,
+               "Runtime::Transit definition (attach narrow)")
+    raster = renderer / "vk_rasterizer.cpp"
+    _edit_once(raster, BARRIER_BEGIN_TOP_OLD, BARRIER_BEGIN_TOP_NEW, "BeginRenderingFull top (attach narrow)")
+    _edit_once(raster, BARRIER_COLOR_OLD, BARRIER_COLOR_NEW, "color attachment transit (attach narrow)")
+    _edit_once(raster, BARRIER_DEPTH_OLD, BARRIER_DEPTH_NEW, "depth attachment transit (attach narrow)")
+    _edit_once(raster, BARRIER_END_OLD, BARRIER_END_NEW, "BeginRenderingFull end (attach narrow)")
+    print("barrier narrow attachment part applied")
 
 
 def main() -> None:
@@ -7015,6 +9864,7 @@ def main() -> None:
     patch_fault_trace_readback(args.root)
     patch_readback_overlap_tracker_page(args.root)
     patch_flip_slot_trace(args.root)
+    patch_present_timing(args.root)
     patch_info_nested_srt(args.root / "shadps4/shader_recompiler/info.h")
     cache = args.root / "shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp"
     emitter = args.root / "shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp"
@@ -7497,6 +10347,26 @@ def main() -> None:
     patch_shader_hle_default_return(args.root)
     patch_uncharted_sync_trace(args.root)
     patch_uncharted_coalesce(args.root)
+    patch_u2_pc_copy_order(args.root)
+    patch_u2_deferred_readback_empty_queue(args.root)
+    patch_u2_batch_small_readback(args.root)
+    patch_u2_batch_scalar_copy_readbacks(args.root)
+    patch_host_copy_checkpoint(args.root)
+    patch_host_copy_completion_wait(args.root)
+    patch_uncharted_compute_math(args.root)
+    patch_videoout_flip_mode_logging(args.root)
+    patch_uncharted_render_visibility(args.root)
+    patch_capture_targets_only(args.root)
+    patch_u2_compute_packet_drain(args.root)
+    patch_u2_dense_migration_queue(args.root)
+    patch_u2_small_readback_event_profile(args.root)
+    patch_u2_mapped_buffer_readback(args.root)
+    patch_async_small_readback(args.root)
+    patch_uma_alias(args.root)
+    patch_uma_tick_wait(args.root)
+    patch_uma_trace_dl(args.root)
+    patch_texdl_trace(args.root)
+    patch_uma_nowait(args.root)
 
 
 if __name__ == "__main__":

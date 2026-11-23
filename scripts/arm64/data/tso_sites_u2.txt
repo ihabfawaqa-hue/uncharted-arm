@@ -4,6 +4,16 @@
 # Measured with GOW3_TSO_SITES on the level (Continue, flips 4000-7000): sites with >= 1000
 # crossings. Columns after '#': crossings counted, containing function, guest instruction.
 # Regenerate: GOW3_TSO_SITES=<file> run, then keep the sites with >= 1000 counts.
+# Wreckage checkpoint, fire and snow, after flip 17500.
+0x680dba  # 539142 _fn_0x680c20 MOV [RBX+R15], RCX
+0x680dd2  # 539142 _fn_0x680c20 MOV [RBX+R15], RCX
+0x680f56  # 539142 _fn_0x680c20 MOV [RSI+RCX], RAX
+0x680f6e  # 539142 _fn_0x680c20 MOV [RSI+RCX], RAX
+0x67fa13  # 269571 _fn_0x67f110 MOV [R15+RDI], RSI
+0x67f9f6  # 269571 _fn_0x67f110 MOV [R15+RAX], RSI
+0x67f9e6  # 269571 _fn_0x67f110 MOV [R15+RAX], RSI
+0x67f9d6  # 269571 _fn_0x67f110 MOV [R15+RAX], RSI
+# Opening-level measurements.
 0x651140  # 5065032 _fn_0x650e40 MOV [RAX+RCX-0x8], 0x1
 0x59b303  # 4343103 _fn_0x59af10 MOV [RAX], RSI
 0x6805c9  # 3017565 _fn_0x6803e0 MOV [R13+RCX], RAX

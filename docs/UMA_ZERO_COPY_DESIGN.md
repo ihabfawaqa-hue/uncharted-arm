@@ -1,0 +1,26 @@
+# Apple Silicon unified-memory (UMA) zero-copy design for the GPU library
+
+Findings of the 2026-11-23 research agent (standalone probe `/private/tmp/uc-uma/uma_probe.c`, outputs in `/private/tmp/uc-uma/`; probe source should be copied under `scripts/arm64/tools/` if kept). All numbers measured on an M2 MacBook Air, KosmicKrisp Mesa 27.0.0-devel (git-09a9fae26d), Vulkan 1.4.
+
+## Why
+The GPU library (shadPS4-derived Vulkan renderer) emulates a discrete GPU: guest memory (CPU) and GPU buffers are separate copies kept coherent with page protection, uploads and downloads (`BufferCache::SynchronizeMemory`, `ReadMemory`/`DownloadMemory` -> `Scheduler::Finish`, dense-arena migration Finish). In U2 the draw thread is blocked ~40% of wall time in these waits (GPU ~50% active). Apple Silicon has unified memory; the copies are unnecessary.
+
+## Demonstrated facts
+- `VK_EXT_external_memory_host` works (pointer and size must be 16 KiB multiples; unaligned pointers are accepted but silently do NOT alias). `VK_EXT_map_memory_placed` also works (fallback). `VK_KHR_buffer_device_address`, timeline semaphores, `VK_EXT_memory_budget` present. One heap (12 GiB DEVICE_LOCAL) with one memory type DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED. No sparse binding. maxMemoryAllocationSize = maxBufferSize = 9.5 GB; imports up to 4 GiB tested; 5200 imports accepted although maxMemoryAllocationCount is 4096 (not enforced).
+- Importing a range of an anonymous mmap (same shape as guest memory: 512 GB mapping, import at +64 GB) as a storage buffer: CPU writes are visible to the GPU and GPU writes are visible to the CPU through the original pointer with NO flush, invalidate or barrier beyond submit/fence ordering (0 mismatches of 16.7M words; negative control fails as expected). Two VkDeviceMemory imports of the same range alias each other.
+- The GPU IGNORES CPU `mprotect` on imported pages (PROT_READ and PROT_NONE both fail to stop GPU writes): the page-fault tracker cannot observe GPU writes under aliasing, and CPU write protection is not needed for the GPU to see CPU writes.
+- BDA of an imported buffer is a separate GPU VA (host 0x11d5ec000 -> GPU 0x151b4f8000): the BDA page table stays.
+- Sync round trip (submit+fence, idle GPU): p50 157 us; pipelined 67-76 us/submit. The stall in the game is queue depth under `Finish`, not fence latency.
+- Linear RGBA8 image binds to imported memory; image coherence NOT verified.
+
+## Code map (out/u1-translation/gow3gpu-source/gpu/shadps4/video_core)
+- Guest->GPU: `buffer_cache.cpp` `SynchronizeMemory` ~957-1030, `UploadCopies` ~1030-1090, `SynchronizeDmaBuffers` 612-640.
+- GPU->guest: `ReadMemory` 276-301 (512 KB window) -> `DownloadMemory` 303-370 (CopyBuffer to HostCached staging, `scheduler.Finish()` ~367, `TryWriteBacking`); callers `InvalidateMemory` 221-227, `ObtainBuffer` 459-464, `Rasterizer::ReadBackSmallWrittenBuffers` (vk_rasterizer.cpp ~4587-4604, called from liverpool.cpp ~338).
+- Dense arenas: `GetDenseArena` 707-872 (buffer created ~755; migration re-uploads, Finish at ~816 and ~847; retirement via DeferOperation), `UpdateDenseBdaPageTable` 875-955. Allocation: `buffer.cpp` 57-80 (`UmaDirectArena`, GOW3_UMA_DIRECT_ARENA, still a separate VMA allocation: only removes the staging copy, not the memcpy or the download Finish).
+- Tracker: `memory_tracker.h` (InvalidateRegion 76, ForEachUploadRange 100, ForEachDownloadRange 134), `region_definitions.h` 4 MB regions, `ExtendWriteFault` 269-274, page protection from the runtime (`gow3gpu_runtime_adapter.c` ~559).
+- Images: `texture_cache.cpp` Finish sites 77, 220, 225, 313, 389; `ProcessDownloadImages` 205-330.
+
+## UMA mode (proposed switch GOW3_UMA_ALIAS=1, default OFF until verified)
+A. Import layer: for each dense arena `vkAllocateMemory` + `VkImportMemoryHostPointerInfoEXT` (HOST_ALLOCATION) over `mem_base + [start, end)` (16 KiB aligned, assert). B. Arena Buffer built on the imported memory instead of a VMA DeviceLocal allocation; migration becomes "new VkBuffer over the same memory" (no re-upload, no Finish). C. Under alias, SynchronizeMemory/UploadCopies/SynchronizeDmaBuffers are no-ops for buffer arenas. D. Under alias, DownloadMemory skips CopyBuffer+TryWriteBacking and waits only for the timeline tick that last wrote the range (needs tick tags on gpu-modified ranges) instead of `Finish`. E. Stop write-protecting buffer-only ranges (keep the tracker for textures): removes most of the ~1143 write faults/s and the OnWriteFault/InvalidateMemory drains. F. Destroy imports before guest munmap/remap (Rasterizer::UnmapMemory). G. BDA page table unchanged. H. Textures unchanged in phase 1 (image-download Finish stays). I. Small-readback path becomes a tick wait or disappears once D exists.
+Risks: live-memory semantics (GPU reads memory at execution time, not at snapshot time: emulator ring/constant reuse may rely on snapshots); CPU reads of GPU-written ranges before the tick wait see partial data (audit guest-read paths: HLE copies, VkRecorder deferred uploads); unmapped imported ranges after munmap; unaligned imports silently do not alias.
+Fallback if import is unusable: `VK_EXT_map_memory_placed` (device memory mapped at a fixed guest address; contents of populated pages are replaced, so copy first).
