@@ -1,0 +1,425 @@
+DECISION RECORD / 23 NOVEMBER 2026 · REVISION 3
+Uncharted 2 on Native Metal
+Implementation-ready rendering pipeline RFC for big2-ps4_Shipping.elf (ARM64 static recompilation) on fanless Apple M2 Air.
+Target: sustained 60 unique displayed frames per second at verified 2560 x 1440 output.
+RECOMMENDED DECISION (DUAL-TRACK WITH HARD GO/NO-GO GATE)
+Execute a bounded native Metal offscreen replay prototype (G0-G1) in parallel with verified Vulkan pipeline fixes (1x1 feedback tracing,
+scoped scalar-copy landing S0-S3, and conditioned barrier narrowing C1-C5). Commit to a full live Metal backend (G3-G4) ONLY if G1
+replay demonstrates >= 2.0 ms/frame equivalent-work savings (or a measured mechanism with comparable whole-frame recovery) at
+strict output parity.
+Where to invest first
+Priority Workstream (Zero Speculative Rewrites) Decision Unlocked
+01 Trace 0x103a810000 (1x1 R32Sfloat, 512 tiled B) from last GPU writer
+to first guest CPU load PC and EOP label publication.
+Proves whether 14.69 ms mean wait can move async,
+overlap 1 frame late, or must stay same-frame.
+02 Capture correlated Vulkan trace + frozen wreckage pass & problem
+shaders (0xc92150ba, 0x43b8ee5e); replay on native Metal.
+Isolates KosmicKrisp translation, encoder splits, barrier, and
+load/store costs on identical work.
+03 Run regime-aware Vulkan parallel track: unpack nowait (+4.1 fps
+plateau), test S0-S3 GPU scalar copy, validate barrier narrow C1-C5.
+Captures immediate low-risk wins on the live renderer and
+establishes an honest Vulkan baseline for G2.
+04 Test true internal resolution scaling (1080p -> 900p [69%] -> 810p
+[56.25%]) at verified 2560x1440 output independently of backend.
+Establishes pixel-cost slope in burning wreckage (currently
+82-93 ms/flip) before committing to MetalFX.
+Architecture direction & tree hygiene
+Keep Liverpool's PM4 decoder, GCN frontend + SSA IR, PS4 surface/tiling metadata, and verified U2 correctness fixes. Prototype Metal
+encoding, bindless resource binding, ordered completion, and presentation below a typed work-record seam while keeping Vulkan as
+reference and rollback. Stamp every build and trace with the exact active tree (staged out/u1-translation/gow3gpu-source/gpu/shadps4/ vs.
+diverged repo-root gpu/shadps4/) and commit SHA.
+Acceptance at a glance
+Release qualification spans title/menu transitions, opening carriage (scored separately across plateau [60-110s], burst, and tail — never
+flips 4000-6000), and a 10-minute burning-wreckage soak (walking, aiming, holstering). Report unique displayed cadence, p50/p95/p99
+intervals, input-to-display latency, confirmed internal vs. 2560x1440 swapchain extent, and visual checks (menu flicker, white fill on Nate/
+gun/holster, terrain/sky/shadows).
+Reading map · 02 Profiling Evidence · 03 Typed Backend Seam · 04 Shared Memory & Ordering · 05 Shaders, Barriers & TBDR · 06 Present & Scaling · 07
+Correlated Benchmark · 08 Parallel Vulkan Track · 09 Delivery Gates & Go/No-Go
+U2 / RENDERING PIPELINE RFC / REVISION 3 01
+02 / PROFILING EVIDENCE
+What the measurements actually support
+Separating blocked host time, GPU active time, and wall-clock workload regimes prevents false attribution and invalid
+extrapolations.
+Empirical Accepted Flips/s by Regime & Scene (AB_REANALYSIS_BY_REGIME.md & U2_M2_FRAMERATE_REPORT.md)
+Carriage Burst [116-146s] Carriage Plateau (Nowait) Carriage Plateau (Baseline) Carriage Tail [+40s] Burning Wreckage (E / O) 60 fps target
+55.6 (17ms vsync)
+34.8 (+4.1 vs ctrl)
+30.7 (32.6 ms)
+17.0 (58.8 ms)
+10.8-12.2 (82-93 ms)
+0 15 30 45 60
+Takeaway: Flips 4000-6000 straddled plateau + burst (creating the 46.7 fps illusion). Plateau (+4.1 fps) and Wreckage (82-93 ms) are distinct regimes.
+Observation Verified Measurement (Local Docs) Design & Attribution Implication
+Carriage regimes Flips 4000-6000 mix 3 wall-clock regimes (30.96-34.85 flips/
+s). Regime-scored baseline: ~29.1-30.7 plateau [60-110s],
+~52.4-55.0 burst [116-146s], ~17.0-17.5 tail [+40s].
+NEVER use flips 4000-6000. Score every A/B by 60-flip
+rolling-median regime edges; differences < 1.5 fps are
+within run noise.
+Nowait bundle (nwB/
+C/X)
+46.73 flips/s in flips 4000-6000 (invalid images) is a window
+artifact. True regime rates: 34.8 plateau (+4.1, sd 0.4 in every
+pair), 55.6 burst (+0.8, 17 ms vsync cap), 18.8 tail (+1.3).
+Only proven consistent plateau lever (+4.1 fps), but
+bundles 5 switches (ALIAS, NOWAIT, TINY_STALE,
+ASYNC_SMALL, TRACE_DL). Unpack one by one.
+1x1 texture feedback 0x103a810000, R32Sfloat, 1x1 (512 tiled bytes): 2,000
+events in 2,000 flips, 14.69 ms mean / 15.84 ms median wait
+(texdl-on). Includes preceding GPU work.
+First target to trace (Priority 01). Standalone
+TINY_STALE=1 was neutral (+0.3 plateau) due to wait
+conservation across other Finish sites.
+Buffer & scalar-copy
+waits
+DownloadMemory: 7.48-8.90 ms/flip inclusive (6 carriage
+runs). Blocking scalar-copy (fin=1): 4.261 ms/flip across
+444/57,712 calls (0.222/flip; 438 exact GPU-dirty src + dst).
+Counts overlap across threads/runs. Do not sum 14.69 +
+8.90 + 4.26 ms; build one correlated dependency timeline
+before forecasting.
+UMA alias & Pace
+arms
+UMA alias: uma-* tail -1.7 vs tick-* tail +1.0 (opposite sign;
+plateau within 1 fps). Pace C/D (VBLANK_HZ=0): 2/4 runs
+collapsed to 66-106 ms at 70-80 s.
+Global UMA alias is neutral, not conclusively slower; pace
+collapses must be guarded before retesting
+FRAMES_AHEAD=2.
+Burning wreckage (E /
+O)
+10.76 flips/s (93 ms median, 111.2 ms p95) and 12.15 flips/s
+(81 ms median, 96 ms p95). Metal trace E: 52.4% GPU active
+(different window from flip rate).
+66-76 ms/flip gap to 16.67 ms target. Multiplying 52.4% by
+93 ms is invalid (different windows); needs one correlated
+CPU/GPU timeline.
+CRITICAL CORRECTION FROM REV 1 -> REV 3: NO UNSUPPORTED HARDWARE CEILING
+The 157-159 us idle submit/fence round trip (67-76 us pipelined) comes from a standalone probe, not U2 submit counts. Likewise,
+combining GPU active % from one Metal trace with flip intervals from another cannot prove a 41-55 ms raw GPU floor in wreckage. G0
+must count actual U2 submits, encoder splits, pass durations, and idle gaps on one unified clock before setting a hardware ceiling.
+Repository evidence · docs/perf/U2_M2_FRAMERATE_REPORT.md · docs/perf/AB_REANALYSIS_BY_REGIME.md · docs/perf/BIMODALITY_ANALYSIS.md ·
+docs/perf/AUDIT_VALIDATION_4.md
+U2 / RENDERING PIPELINE RFC / REVISION 3 02
+03 / ARCHITECTURE & SEAM
+Typed work-record boundary & dual-backend seam
+Decouple guest PM4 intent from host API encoding using an explicit typed packet stream so Vulkan remains the live reference
+while Metal starts as a deterministic replay target.
+Typed Work-Record Seam: Preserving Vulkan Reference While Prototyping Native Metal Replay
+Vulkan Reference
+Live fallback + V1-V4
+Captures G0/G1 bundle
+Guest + Liverpool
+PM4 DCB/CCB/ACB
+EOP, Flip, Map/Unmap
+Typed WorkRecord
+Immutable draw/dispatch
+Mapping gen + seq + CRC
+G2 GATE
+Parity + >=2ms
+Go / No-Go
+Metal Replay -> Live
+G1 offscreen replay
+G3 opt-in if G2 >= 2ms
+Layer Keep / Adapt Strict Ownership & Boundary Contract
+Guest + Liverpool KEEP (amdgpu/liverpool.*) PM4 decode (DCB/CCB/ACB), register state, ring order, GNM SubmitDone, EOP/EOS,
+WaitRegMem, flips, memory map/unmap. Emits immutable WorkRecords.
+Typed Work Stream NEW (video_core/
+work_record.h)
+Backend-neutral packets carrying resource views + mapping generation, access intent,
+queue/seq IDs, dynamic state, and explicit readback/publish requests.
+Vulkan Reference
+Adapter
+ADAPT (renderer_vulkan/) Preserves existing GetDrawPreparation, DrainDrawPipe, templated markers, and
+RunInOrder callbacks while serializing frozen G0/G1 replay bundles.
+Metal Prototype / Live NEW (renderer_metal/) Owns MTLCommandQueue, MSL/PSO/MTLBinaryArchive caches, MetalMemoryArena
+leases, bindless argument tables, encoder batching, and deferred reclamation.
+Concrete WorkRecord & ReplayBundle Packet Schema (G0/G1 Contract)
+struct WorkRecordHeader { uint64_t work_seq; uint32_t frame_gen; uint16_t queue_id; WorkOp op; };
+// WorkOp: Draw, DrawIndirect, Dispatch, DispatchIndirect, CopyBuffer, FillBuffer, ReadbackReq, EopPublish, Flip
+struct DrawPayload { uint64_t vs_hash, ps_hash; uint8_t rt_mask; ImageViewKey cb[8], db; DynState state;
+uint16_t num_bufs, num_imgs; /* followed by GuestSpanLease[] + ImageAccess[] */ };
+struct ReadbackReq { uint64_t guest_va; uint32_t bytes; uint64_t producer_seq; uint64_t eop_label_va; uint64_t eop_val; };
+// ReplayBundle: serialized WorkRecord stream + initial guest page snapshots + expected Vulkan RT/buffer CRC32 per pass.
+FIRST LIVE SCHEDULING RULE (AVOID PREMATURE MULTI-QUEUE COMPLEXITY)
+Inventory all Liverpool -> Vulkan::Rasterizer coupling sites (GetDrawPreparation, synchronous DrainDrawPipe, templated markers,
+RunInOrder) and keep them intact through the Vulkan adapter. Use ONE ordered MTLCommandQueue with monotonic work_seq IDs for
+the first live Metal backend, bounding in-flight frames and retained leases. Abort any replay immediately on an unsupported packet —
+never silently drop a draw or dispatch.
+Primary code · out/u1-translation/gow3gpu-source/gpu/shadps4/video_core/amdgpu/liverpool.{h,cpp} · renderer_vulkan/vk_rasterizer.h · core/libraries/videoout/
+driver.cpp
+U2 / RENDERING PIPELINE RFC / REVISION 3 03
+04 / MEMORY & ORDERING CONTRACT
+Shared memory, mapping leases & ordered completion
+Unified physical memory removes copies only when layout, lifetime, guest protection, and publication order are explicitly
+enforced.
+Ordered Completion Pipeline: Separating GPU Finish, Host Coherency & Guest EOP Publication (Zero Fault-Handler Cycles)
+1. GPU Execution & Tick
+Single ordered queue
+Exact producer work_seq
+addCompletedHandler
+2. Host Landing & Leases
+UMA shared or staging copy
+InvalidateGuestRangeExact
+Pin MappingLease -> retire
+3. Ordered Guest Publish
+Drain FIFO EOP/EOS labels
+Only after prereqs land
+No fault-thread cycle
+Critical verified fact from GPU_SIDE_SCALAR_COPY_DESIGN.md: default readbacks mode is Relaxed (emulator_settings.h:30), which
+does NOT apply read-protection to GPU-dirty pages (Precise only). Therefore, page faults are NOT a sync point by default — every CPU
+consumer (SRT walker, guest binary, Rasterizer::ReadMemory) must either check a locked pending-write index or observe an ordered EOP
+label.
+Subsystem / Hazard Failure Mode Observed or Proven Mandatory Design Contract (Metal & Vulkan)
+Coarse UMA Import
+(MetalMemoryArena)
+1,300+ micro-imports fragment residency;
+sparse guest VA breaks flat arrays; unmap
+while GPU reads crashes.
+Import only confirmed contiguous 16 KB-aligned host spans <=
+device.maxBufferLength. Index via two-level sparse table (L1 256 MB
+-> L2 256 KB). Pin each span with MappingLease{refcount, last_tick};
+on remap/unmap invalidate translation immediately and retire lease
+after GPU completion.
+CPU writes while GPU reads CPU overwrites transient uniforms or
+dynamic VBs before GPU reads them.
+Keep triple-buffered ConstantRing snapshots for transient constants
+(<=64 KB). Track dynamic VB/IB/storage ranges; version, copy, or gate
+overlapping CPU writes by resource lifetime.
+GPU writes while CPU reads
+(Relaxed mode)
+Stale reads on 1x1 RT (0x103a810000),
+scalar-copy dsts (0x2d215c3b,
+0x6a6422a9), or raycast fn_0xa93740.
+Track producer work_seq + generation for exact byte spans under
+mutex. Install lightweight callback hook before CopySparseMemory in
+shader_recompiler/info.h:252,299,316 for SRT walker. Wait only on
+overlapping spans — never global DrainLandings().
+InvalidateRegion write-back
+hazard
+Calling InvalidateMemory AFTER writing
+fresh copy overwrites new bytes with stale
+GPU-dirty pages.
+Drop GPU-dirty bits via InvalidateGuestRangeExact BEFORE queuing
+a GPU-side scalar copy or landing fresh host bytes (verified at
+vk_shader_hle.cpp:331).
+Fault-handler deadlock
+(P1440 stall)
+Precise read-fault handler waited in
+Scheduler::Finish while recorder needed
+page op serviced by blocked thread.
+Never block a fault handler on the thread needed to release/retire it.
+Hand queue ownership to an independent completion stage first; guard
+vk_pipeline_cache.cpp:1443 sigsetjmp worker threads against waiting
+on unsubmitted draw-thread ticks.
+U2 CASE TO INSTRUMENT FIRST (G0 MANDATORY ARTIFACT)
+1. For 0x103a810000 (1x1 R32Sfloat, 512 tiled B): log last GPU writer (check 0x784b6f74 16x16 float pass at 0x114ad70000), detile/
+copy tick, GPU completion, first guest CPU load PC, and EOP label. Preserve current generation until a trace proves 1-frame lag is legal.
+2. For scalar copies 0x2d215c3b and 0x6a6422a9 (438/444 blocking calls have exact GPU-dirty src + dst): log producer-to-consumer
+hazard class, verify contiguous copy assumption with UNCHARTED_SCOPY_VERIFY=1 byte equality, and protect Nate/gun/holster
+white-fill regression.
+References · docs/perf/GPU_SIDE_SCALAR_COPY_DESIGN.md · docs/UMA_ZERO_COPY_DESIGN.md · P1440-001700/stall-cpu.txt · Apple
+MTLResourceStorageModeShared rules
+U2 / RENDERING PIPELINE RFC / REVISION 3 04
+05 / SHADERS, BARRIERS & TBDR
+Shader parity, pass grouping & safe attachment discard
+Establish bit-accurate shader and pass parity before changing a single barrier or load/store action. Optimize only measured
+encoder breaks.
+Verification Gate Exact U2 Shaders & Features to Exercise Pass / Fail Parity Rule
+Compute & BDA / SRT 0xc92150ba (mesh raycast gather) against known inputs;
+0x43b8ee5e (dynamic SRT/BDA address lookup) with both
+resident and absent pages; wave64 -> SIMD32 ballot/lane
+masks & workgroup barriers.
+Exact byte-for-byte match against captured Vulkan
+compute output buffers on M2 hardware.
+Graphics & Vertex
+Fetch
+Programmable vertex fetch via S# gpuAddress, texture formats/
+swizzles, BCn/D32S8, descriptor OOB bounds, clip-space/depth
+[0,1], blending, and motion vectors (CameraMotion /
+ObjectMotion).
+Per-pass floating-point tolerance agreed prior to A/B;
+zero missing terrain, sky, shadows, or white material fill.
+Bindless ABI & PSO
+Cache
+SPIRV-Cross (MSL 3.1, argument_buffers=true) binding map
+must match draw-time Metal 3 gpuAddress + MTLResourceID
+layout. Key PSOs on full baked state + translator version in
+MTLBinaryArchive.
+100% of menu, carriage, and wreckage SPIR-V corpus
+compiles cleanly via xcrun metal; cache invalidates on
+ABI bump.
+Fast Math
+Qualification
+Audit active Metal math flags on current build (run.sh sets
+GOW3_PRECISE_SHADER_MATH=0). Test
+MTLMathModeFast on fragment and isolated compute allowlist.
+Targeted pass diff shows zero NaN/lighting/white-fill
+regressions.
+Pass Grouping & Barrier Safety: Group consecutive draws into one MTLRenderCommandEncoder ONLY while attachment views, extents,
+layers, sample counts, resolves, and load/store intent match. Split at real attachment RAW/feedback boundaries, explicit clears,
+incompatible views, or queue handoffs. Count every encoder break by cause before optimizing.
+TBDR Load/Store & Memoryless Discipline: Require explicit discard/clear semantics or a proven current-frame full overwrite before setting
+MTLLoadActionDontCare or MTLStoreActionDontCare. Later depth sampling, aliased views, resolves, and CPU downloads keep
+attachments live. Use prior-frame liveness ONLY to nominate candidates for tracing — never as an unverified blind discard. Enable
+MTLStorageModeMemoryless strictly where full lifetime fits inside one render pass.
+Code review · docs/perf/BARRIER_NARROW_REVIEW.md · Khronos SPIRV-Cross MSL 3.1 options · Apple TBDR & MTLStorageModeMemoryless guidelines
+U2 / RENDERING PIPELINE RFC / REVISION 3 05
+06 / OUTPUT, PRESENT & SCALING
+Isolate present correctness before scaling internal resolution
+Backend choice, presentation path, and internal rendering resolution are three independent variables — measure and qualify
+them separately.
+Presentation & Menu Flicker Diagnosis: Trace each guest flip as a tuple (guest_buf_idx, flip_arg, render_gen, prepare_tick, drawable_id,
+display_ts) and pin the association until GPU and presenter both release it. Distinguish three separate failure modes: (a) repeated stale
+render generation, (b) accepted but undisplayed flip, and (c) genuinely rendered dark frame. Start with equivalent FIFO pacing and one
+known-correct intermediate path; test direct-to-CAMetalDrawable (checking framebufferOnly usage and MetalFX output usage
+requirements) only after menu flicker is zeroed and letterbox/gamma/HUD placement match.
+Resolution Arm Pixel Load vs.
+1080p
+Hold Fixed Required Measurements
+Arm A · 1920 x 1080 100.0% (2.07 MP) Same wreckage save/route, camera,
+effects, verified 2560 x 1440 swapchain
+extent.
+Per-pass GPU ms, CPU encode & waits, confirm
+actual guest RT dimensions (not just config flag).
+Arm B · 1600 x 900 69.4% (1.44 MP) Same route & 2560 x 1440 output;
+verify which scene targets actually
+scaled.
+Slope of GPU ms per pass; flag unscaled fixed-res
+targets (shadows, particles, post).
+Arm C · 1440 x 810 56.25% (1.17 MP) Same route & 2560 x 1440 output +
+spatial upscale (FSR1 or
+MTLFXSpatialScaler).
+Net frame-time recovery minus scaler cost; aliasing
+and snow/fire particle legibility.
+SCALING ADOPTION ORDER (NO PREMATURE TEMPORAL COMPLEXITY)
+1. Confirm scene-color vs. UI/HUD split and run fixed spatial scaling (900p or 810p -> 2560x1440) first, reporting internal preset
+alongside every FPS number. 2. Add dynamic resolution (PID smoothed on MTLCommandBuffer GPUEndTime-GPUStartTime, discrete
+steps, hysteresis, scene-cut reset) only after mapping every affected pass. 3. Defer MTLFXTemporalScaler until motion vectors, depth,
+jitter, exposure, and history resets are verified across cuts and menus.
+References · CAMetalLayer framebufferOnly · MTLFXSpatialScaler & MTLFXTemporalScaler output texture usage · vk_scene_resolution.h
+U2 / RENDERING PIPELINE RFC / REVISION 3 06
+07 / CORRELATED BENCHMARK & PARITY
+Make every A/B run reproducible and regime-pure
+Use frozen replay captures for exact backend attribution, and warmed, interleaved, regime-scored live U2 routes for release
+decisions.
+Unified Correlated Trace Schema (Single Monotonic Clock Across CPU, GPU & Present)
+COMMON: monotonic_ns, thread_id, frame_gen, queue_id, work_seq, event_type, begin_or_end, clock_domain, reason
+RESOURCE: guest_va, bytes, mapping_gen, producer_seq, target_tick, completed_tick, tick_state (open|submitted|done)
+PRESENT: guest_flip_seq, buf_idx, drawable_id, render_gen, internal_w_h, swapchain_w_h, actual_display_ts
+REGIME: plateau = [60s, min(110s, burst_start)); burst_start = first t>60s where 60-flip rolling median < 20ms;
+burst_end = first t>burst_start where 60-flip rolling median > 40ms; tail = [burst_end, burst_end + 40s].
+Protocol Dimension Mandatory Standard for Every Paired Run
+Routes & Separation Three fixed routes: (1) Title/Menu transitions, (2) Opening carriage scored strictly by plateau/burst/tail, (3) Burning
+wreckage (walking, aiming, holstering) + 10-minute thermal soak for finalists. Never mix capture/visual dumps with
+throughput timing.
+Pairing & Thermal Control Minimum 5 interleaved A/B pairs (ABABABABAB) after shader cache warm-up, 90 s cool-down to Nominal thermal
+pressure, AC power, zero background builds. Log pmset -g therm, vm.swapusage, and powermetrics where
+available.
+Correctness & Regressions Compare color/depth/stencil and exact compute bytes against Vulkan reference with pre-agreed FP tolerances.
+Explicit checklist: zero new menu flicker, missing terrain/sky, broken shadows, material flashes, or white fill on
+Nate/gun/holster.
+Throughput & Latency At 60 Hz, report game-rendered count, accepted-flip count, and UNIQUE displayed-frame count separately, plus
+missed/duplicated refreshes, p50/p95/p99 frame intervals, and input-to-display latency.
+Reference protocol · docs/perf/U2_M2_FRAMERATE_REPORT.md · docs/perf/AB_REANALYSIS_BY_REGIME.md
+U2 / RENDERING PIPELINE RFC / REVISION 3 07
+08 / PARALLEL VULKAN TRACK
+Low-risk Vulkan gains running in parallel with G0-G1
+While the Metal replay prototype isolates backend translation cost, four verified Vulkan-side experiments recover immediate
+frame time and prevent over-attributing shared bottlenecks to Vulkan.
+Parallel Vulkan Track Verified Source & Preconditions Expected Outcome & Safety Guard
+V1 · Unpack Nowait Bundle
+(+4.1 fps plateau)
+AB_REANALYSIS_BY_REGIME.md: test ALIAS=1 +
+TRACE_DL=0 + NOWAIT, then ASYNC_SMALL
+without TINY_STALE (5+ interleaved pairs).
+Isolates which exact switch drives the +4.1 fps plateau
+win so we don't keep dead/unsafe flags.
+V2 · GPU-Side Scalar Copy (S0
+-> S3)
+GPU_SIDE_SCALAR_COPY_DESIGN.md: S1 scoped
+pending_copies mutex map + info.h walker hook; S2
+GPU CopyBuffer + SubmitForLanding; S3 aliased dst.
+Targets 1.0-2.5 ms/flip of the 4.26 ms blocking scalar-
+copy bucket. Gate on
+UNCHARTED_SCOPY_VERIFY=1 byte equality &
+Nate/gun visual check.
+V3 · Conditioned Barrier
+Narrowing (C1-C5)
+BARRIER_NARROW_REVIEW.md: add C1 guard
+(refuse keep-open if VkImage is depth redirect or
+ObjectMotion), C2 MoltenVK/KosmicKrisp in-scope
+barrier check, C3/C5 sync validation.
+Reduces Metal encoder splits safely on Vulkan — gives
+a fair apples-to-apples Vulkan baseline at Gate G2.
+V4 · O(1) GetDenseArena +
+Compute Drain Fix
+patch_dense_arena_fast (patch_gow3_gpu.py:9270,
+unapplied) +
+UNCHARTED_COMPUTE_PACKET_DRAIN=1
+(liverpool.cpp:850) + inline ResolveReadbacks.
+Trims 11-14% DrawRec CPU self time and 12-17%
+Stage A compute-drain waits with very low visual risk.
+Verified reviews · docs/perf/GPU_SIDE_SCALAR_COPY_DESIGN.md · docs/perf/BARRIER_NARROW_REVIEW.md · docs/
+U2_60FPS_PERFORMANCE_AUDIT.pdf
+U2 / RENDERING PIPELINE RFC / REVISION 3 08
+09 / DELIVERY GATES & GO/NO-GO
+Implementation order & explicit stop/pivot criteria
+Advance to the next gate ONLY when the prior gate's reproducible artifact bundle is verified. No gate assumes unmeasured
+savings.
+Gate Concrete Deliverable Bundle Objective Exit / Go-No-Go Criteria
+G0 · Correlated
+Baseline
+Correlated Vulkan trace bundle (menu, carriage,
+wreckage) + route scripts, build SHA, tree tag, config,
+logs, and reference images.
+1x1 feedback reader PC identified (or dependency bounded); major
+waits, submits, pass splits, and GPU intervals attributed on one clock.
+G1 · Native Metal
+Replay
+Offscreen Metal replay harness for a measured
+wreckage pass + executable parity tests for
+0xc92150ba (raycast) and 0x43b8ee5e (dynamic
+BDA).
+Bit/tolerance parity with Vulkan reference. Warm paired replay reports
+CPU encode ms, GPU ms, encoder count, and explicit list of live costs
+outside replay.
+G2 · Investment
+Go / No-Go
+Whole-frame recovery model combining G1 replay
+delta, G0 pass frequencies, and V1-V4 Vulkan A/B wins
+(plus 900p/810p resolution slope).
+GO TO LIVE METAL only if equivalent-work savings >= 2.0 ms/frame
+(or verified mechanism with >= 2.0 ms projected whole-frame recovery
++ follow-up trace). Never extrapolate one microbenchmark blindly.
+G3 · Live Metal
+Parity
+Opt-in GOW3_BACKEND=metal (Vulkan fallback
+intact), one ordered MTLCommandQueue, safe coarse
+UMA leases, ordered EOP/readback,
+MTLBinaryArchive.
+Boots menu, carriage, and wreckage cleanly. Passes ordered
+readback, mapping churn, scene transitions, and visual regression
+checklist before tuning.
+G4 · Tune &
+Qualify 1440p
+TBDR verified DontCare/memoryless passes, narrow
+MTLFence/MTLEvent barriers, confirmed spatial
+scaling (900p/810p + MetalFX) -> 2560x1440.
+Sustains target unique displayed cadence & latency across 10-minute
+wreckage thermal soak. Publishes exact internal preset and any
+remaining ms gap.
+WHEN TO STOP OR PIVOT (EXPLICIT ANTI-SUNK-COST RULE)
+If G1 Metal replay shows < 2.0 ms/frame savings at output parity, DO NOT build a live Metal backend — redirect 100% of effort to the
+Vulkan feedback/readback/queueing paths (V1-V4) and resolution scaling. If the burning wreckage remains GPU-bound above 16.67 ms
+even at the lowest acceptable internal resolution (810p) during the 10-minute fanless soak, publish the verified attainable quality/
+framerate tier and exact remaining frame-time gap rather than compromising visual integrity.
+First Handoff Artifact (G0 + G1 Package): One self-contained reproducible bundle containing the correlated Vulkan baseline, serialized
+wreckage WorkRecord pass & resource snapshots, full U2 shader corpus (menu + carriage + wreckage), SPIRV-Cross -> MSL compile log,
+Vulkan-vs-Metal replay image/buffer diffs, and paired timing traces. That single bundle answers — with zero guesswork — whether a live
+Metal backend earns its engineering cost.
+Revision 3 scope · Synthesizes Revision 2 RFC with local evidence in docs/perf/ (U2_M2_FRAMERATE_REPORT, AB_REANALYSIS_BY_REGIME,
+GPU_SIDE_SCALAR_COPY_DESIGN, BARRIER_NARROW_REVIEW). Read-only paper design; zero source files modified.
+U2 / RENDERING PIPELINE RFC / REVISION 3 09
